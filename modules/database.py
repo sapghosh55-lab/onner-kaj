@@ -3,7 +3,9 @@ import sqlite3
 import hashlib
 import secrets
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
+
+from modules.authenticator import is_2fa_mandatory, is_lockout_active
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / "database" / "ehr.db"
@@ -29,11 +31,49 @@ def hash_password(password, salt=None):
 
 
 def verify_password(password, stored):
-    salt, _ = stored.split(":")
+    if not password or not stored or ":" not in stored:
+        return False
+    salt, _ = stored.split(":", 1)
     return secrets.compare_digest(
         hash_password(password, salt),
         stored
     )
+
+
+def _migrate_users_table(con):
+    """Safely add 2FA and OTP rate-limiting columns to existing users table."""
+    existing_cols = {
+        row["name"]
+        for row in con.execute("PRAGMA table_info(users)").fetchall()
+    }
+    migrations = [
+        ("totp_secret_enc", "TEXT DEFAULT NULL"),
+        ("totp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+        ("totp_enrolled", "INTEGER NOT NULL DEFAULT 0"),
+        ("otp_failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("otp_locked_until", "TEXT DEFAULT NULL"),
+        ("last_totp_timestep", "INTEGER DEFAULT NULL"),
+    ]
+    for col_name, col_def in migrations:
+        if col_name not in existing_cols:
+            con.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+
+
+def _sanitize_user(row):
+    """Return a user dict safe for session state without secrets or hashes."""
+    if not row:
+        return None
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "full_name": row["full_name"],
+        "username": row["username"],
+        "role": row["role"],
+        "totp_enabled": bool(row["totp_enabled"]) if "totp_enabled" in keys else False,
+        "totp_enrolled": bool(row["totp_enrolled"]) if "totp_enrolled" in keys else False,
+        "otp_failed_attempts": int(row["otp_failed_attempts"] or 0) if "otp_failed_attempts" in keys else 0,
+        "otp_locked_until": row["otp_locked_until"] if "otp_locked_until" in keys else None,
+    }
 
 
 def init_db():
@@ -83,7 +123,19 @@ def init_db():
             previous_hash TEXT,
             entry_hash TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            password_verified INTEGER NOT NULL DEFAULT 1,
+            otp_verified INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0
+        );
         """)
+
+        _migrate_users_table(con)
 
         demo_users = [
             ("D001", "Demo Doctor", "doctor", "doctor123", "doctor"),
@@ -99,7 +151,9 @@ def init_db():
 
             if not existing:
                 con.execute(
-                    "INSERT INTO users VALUES (?, ?, ?, ?, ?)",
+                    """INSERT INTO users
+                    (id, full_name, username, password_hash, role)
+                    VALUES (?, ?, ?, ?, ?)""",
                     (uid, name, username, hash_password(password), role)
                 )
 
@@ -122,7 +176,9 @@ def register_patient(name, username, password):
 
         try:
             con.execute(
-                "INSERT INTO users VALUES (?, ?, ?, ?, ?)",
+                """INSERT INTO users
+                (id, full_name, username, password_hash, role)
+                VALUES (?, ?, ?, ?, ?)""",
                 (patient_id, name, username,
                  hash_password(password), "patient")
             )
@@ -133,18 +189,223 @@ def register_patient(name, username, password):
 
 
 def authenticate(username, password):
+    clean_username = (username or "").strip()
+    if not clean_username or not password:
+        return None
+
     with connect() as con:
         user = con.execute(
             "SELECT * FROM users WHERE username=?",
-            (username,)
+            (clean_username,)
         ).fetchone()
 
         if user and verify_password(
             password, user["password_hash"]
         ):
-            return dict(user)
+            return _sanitize_user(user)
 
     return None
+
+
+def get_user_by_id(user_id):
+    if not user_id:
+        return None
+    with connect() as con:
+        row = con.execute(
+            """SELECT id, full_name, username, role,
+                      totp_enabled, totp_enrolled,
+                      otp_failed_attempts, otp_locked_until
+               FROM users WHERE id=?""",
+            (user_id,)
+        ).fetchone()
+        return _sanitize_user(row)
+
+
+def get_all_users_security_overview():
+    with connect() as con:
+        rows = con.execute(
+            """SELECT id, full_name, username, role,
+                      totp_enabled, totp_enrolled,
+                      otp_failed_attempts, otp_locked_until
+               FROM users ORDER BY role, id"""
+        ).fetchall()
+        return [_sanitize_user(row) for row in rows]
+
+
+def get_user_totp_state(user_id):
+    """Return internal TOTP state for verification only; never expose to UI/logs."""
+    if not user_id:
+        return None
+    with connect() as con:
+        row = con.execute(
+            """SELECT id, role, totp_secret_enc, totp_enabled, totp_enrolled,
+                      otp_failed_attempts, otp_locked_until, last_totp_timestep
+               FROM users WHERE id=?""",
+            (user_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def save_user_totp_enrollment(user_id, encrypted_secret):
+    if not user_id or not encrypted_secret:
+        return False
+    with connect() as con:
+        cur = con.execute(
+            """UPDATE users
+               SET totp_secret_enc=?,
+                   totp_enabled=1,
+                   totp_enrolled=1,
+                   otp_failed_attempts=0,
+                   otp_locked_until=NULL
+               WHERE id=?""",
+            (encrypted_secret, user_id)
+        )
+        return cur.rowcount > 0
+
+
+def disable_user_totp(user_id):
+    with connect() as con:
+        row = con.execute(
+            "SELECT role FROM users WHERE id=?",
+            (user_id,)
+        ).fetchone()
+        if not row:
+            return False, "User not found."
+        if is_2fa_mandatory(row["role"]):
+            return False, "Two-factor authentication is mandatory for this role and cannot be disabled."
+
+        con.execute(
+            """UPDATE users
+               SET totp_secret_enc=NULL,
+                   totp_enabled=0,
+                   totp_enrolled=0,
+                   otp_failed_attempts=0,
+                   otp_locked_until=NULL,
+                   last_totp_timestep=NULL
+               WHERE id=?""",
+            (user_id,)
+        )
+        return True, "Two-factor authentication disabled."
+
+
+def record_otp_failure(user_id, max_attempts=5, lockout_seconds=180):
+    now = datetime.now()
+    with connect() as con:
+        row = con.execute(
+            "SELECT otp_failed_attempts, otp_locked_until FROM users WHERE id=?",
+            (user_id,)
+        ).fetchone()
+        if not row:
+            return 0, None
+
+        locked, _ = is_lockout_active(row["otp_locked_until"], now=now)
+        if locked:
+            return int(row["otp_failed_attempts"] or 0), row["otp_locked_until"]
+
+        # If a prior lockout expired, start a fresh attempt window from 1.
+        prev_attempts = 0 if row["otp_locked_until"] else int(row["otp_failed_attempts"] or 0)
+        new_attempts = prev_attempts + 1
+        locked_until = None
+        if new_attempts >= max_attempts:
+            locked_until = (now + timedelta(seconds=lockout_seconds)).isoformat()
+
+        con.execute(
+            """UPDATE users
+               SET otp_failed_attempts=?, otp_locked_until=?
+               WHERE id=?""",
+            (new_attempts, locked_until, user_id)
+        )
+        return new_attempts, locked_until
+
+
+def reset_otp_failures(user_id, used_timestep=None):
+    with connect() as con:
+        if used_timestep is not None:
+            con.execute(
+                """UPDATE users
+                   SET otp_failed_attempts=0,
+                       otp_locked_until=NULL,
+                       last_totp_timestep=?
+                   WHERE id=?""",
+                (int(used_timestep), user_id)
+            )
+        else:
+            con.execute(
+                """UPDATE users
+                   SET otp_failed_attempts=0,
+                       otp_locked_until=NULL
+                   WHERE id=?""",
+                (user_id,)
+            )
+
+
+def _hash_session_token(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_auth_session(user_id, otp_verified=False, ttl_hours=8):
+    token = secrets.token_urlsafe(32)
+    token_hash = _hash_session_token(token)
+    now = datetime.now()
+    expires_at = (now + timedelta(hours=ttl_hours)).isoformat()
+
+    with connect() as con:
+        con.execute(
+            """INSERT INTO auth_sessions
+               (token_hash, user_id, password_verified, otp_verified, created_at, expires_at, revoked)
+               VALUES (?, ?, 1, ?, ?, ?, 0)""",
+            (token_hash, user_id, 1 if otp_verified else 0, now.isoformat(), expires_at)
+        )
+    return token
+
+
+def get_auth_session(token):
+    if not token or not isinstance(token, str):
+        return None
+    token_hash = _hash_session_token(token)
+    with connect() as con:
+        row = con.execute(
+            "SELECT * FROM auth_sessions WHERE token_hash=? AND revoked=0",
+            (token_hash,)
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            expires_at = datetime.fromisoformat(row["expires_at"])
+        except ValueError:
+            return None
+        if expires_at <= datetime.now():
+            con.execute(
+                "UPDATE auth_sessions SET revoked=1 WHERE token_hash=?",
+                (token_hash,)
+            )
+            return None
+        return dict(row)
+
+
+def mark_auth_session_otp_verified(token):
+    if not token or not isinstance(token, str):
+        return False
+    token_hash = _hash_session_token(token)
+    with connect() as con:
+        cur = con.execute(
+            """UPDATE auth_sessions
+               SET otp_verified=1
+               WHERE token_hash=? AND revoked=0""",
+            (token_hash,)
+        )
+        return cur.rowcount > 0
+
+
+def revoke_auth_session(token):
+    if not token or not isinstance(token, str):
+        return
+    token_hash = _hash_session_token(token)
+    with connect() as con:
+        con.execute(
+            "UPDATE auth_sessions SET revoked=1 WHERE token_hash=?",
+            (token_hash,)
+        )
 
 
 def get_all_patients():
