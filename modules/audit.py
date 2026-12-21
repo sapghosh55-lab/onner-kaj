@@ -1,53 +1,422 @@
+"""Audit logging and verification for the hash-linked SQLite ledger.
 
-import json
+Note: Entries are stored as a SHA-256 hash-linked ledger in SQLite,
+not a decentralized blockchain.
+"""
+
 import hashlib
+import json
 
 from modules.database import (
     add_audit,
-    get_audit_logs,
     add_ledger_entry,
-    get_ledger,
-    verify_ledger
+    get_audit_logs as _db_get_audit_logs,
+    get_ledger as _db_get_ledger,
+    verify_ledger as _db_verify_ledger,
 )
 
+# Canonical workflow event names
+EVENT_RECORD_UPLOADED = "record_uploaded"
+EVENT_ACCESS_REQUEST = "access_request"
+EVENT_ACCESS_APPROVED = "access_approved"
+EVENT_ACCESS_DENIED = "access_denied"
+EVENT_ACCESS_REVOKED = "access_revoked"
+EVENT_RECORD_VIEWED = "record_viewed"
+EVENT_UNAUTHORIZED_ACCESS_ATTEMPT = "unauthorized_access_attempt"
 
-def log_event(actor, event, details=""):
-    add_audit(actor, event, details)
+GENESIS_HASH = "GENESIS"
+LEDGER_STORAGE_TYPE = "hash-linked SQLite ledger"
 
-    add_ledger_entry(
-        event,
-        json.dumps({
-            "actor": actor,
-            "details": details
-        }, sort_keys=True)
+
+def _row_to_dict(row):
+    if isinstance(row, dict):
+        return dict(row)
+    if hasattr(row, "keys"):
+        return {key: row[key] for key in row.keys()}
+    return {"value": row}
+
+
+def _canonical_json(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _sha256_json(data):
+    return hashlib.sha256(_canonical_json(data).encode("utf-8")).hexdigest()
+
+
+def _format_details(details, fields=None):
+    parts = []
+    if fields:
+        for key, value in fields.items():
+            if value not in (None, ""):
+                parts.append(f"{key}={value}")
+    if details not in (None, ""):
+        text = details if isinstance(details, str) else _canonical_json(details)
+        parts.append(text)
+    return " | ".join(parts)
+
+
+def _get_latest_entry_hash():
+    entries = get_ledger()
+    if not entries:
+        return GENESIS_HASH
+    latest = max(
+        entries,
+        key=lambda entry: entry.get("id") if isinstance(entry.get("id"), int) else -1,
+    )
+    return latest.get("entry_hash") or GENESIS_HASH
+
+
+def log_event(actor, event, details="", metadata=None):
+    """Record an event in both audit_logs and the hash-linked SQLite ledger."""
+    normalized_actor = str(actor)
+    normalized_event = str(event)
+    normalized_details = (
+        details if isinstance(details, str) else _canonical_json(details)
+    )
+    previous_entry_hash = _get_latest_entry_hash()
+
+    core_payload = {
+        "actor": normalized_actor,
+        "event": normalized_event,
+        "details": normalized_details,
+        "previous_entry_hash": previous_entry_hash,
+    }
+    if metadata:
+        core_payload["metadata"] = metadata
+
+    payload_hash = _sha256_json(core_payload)
+    ledger_payload = {
+        **core_payload,
+        "payload_hash": payload_hash,
+    }
+
+    add_audit(normalized_actor, normalized_event, normalized_details)
+    add_ledger_entry(normalized_event, _canonical_json(ledger_payload))
+
+    return {
+        "actor": normalized_actor,
+        "event": normalized_event,
+        "details": normalized_details,
+        "previous_entry_hash": previous_entry_hash,
+        "payload_hash": payload_hash,
+    }
+
+
+def log_record_uploaded(actor, record_id, filename="", file_hash="", details=""):
+    """Log a medical record upload event."""
+    metadata = {
+        "record_id": str(record_id),
+        "filename": str(filename),
+        "file_hash": str(file_hash),
+    }
+    return log_event(
+        actor,
+        EVENT_RECORD_UPLOADED,
+        _format_details(
+            details,
+            {"Record ID": record_id, "Filename": filename, "SHA-256": file_hash},
+        ),
+        metadata=metadata,
     )
 
-    return True
+
+def log_access_request(actor, record_id, patient_id="", details=""):
+    """Log a request for access to a patient's record."""
+    metadata = {
+        "record_id": str(record_id),
+        "patient_id": str(patient_id),
+    }
+    return log_event(
+        actor,
+        EVENT_ACCESS_REQUEST,
+        _format_details(
+            details,
+            {"Record ID": record_id, "Patient ID": patient_id},
+        ),
+        metadata=metadata,
+    )
+
+
+def log_access_approved(actor, permission_id, record_id="", doctor_id="", details=""):
+    """Log patient approval of an access request."""
+    metadata = {
+        "permission_id": str(permission_id),
+        "record_id": str(record_id),
+        "doctor_id": str(doctor_id),
+    }
+    return log_event(
+        actor,
+        EVENT_ACCESS_APPROVED,
+        _format_details(
+            details,
+            {
+                "Permission ID": permission_id,
+                "Record ID": record_id,
+                "Doctor ID": doctor_id,
+            },
+        ),
+        metadata=metadata,
+    )
+
+
+def log_access_denied(actor, permission_id="", record_id="", reason="", details=""):
+    """Log a denied access request or blocked authorization check."""
+    metadata = {
+        "permission_id": str(permission_id),
+        "record_id": str(record_id),
+        "reason": str(reason),
+    }
+    return log_event(
+        actor,
+        EVENT_ACCESS_DENIED,
+        _format_details(
+            details,
+            {
+                "Permission ID": permission_id,
+                "Record ID": record_id,
+                "Reason": reason,
+            },
+        ),
+        metadata=metadata,
+    )
+
+
+def log_access_revoked(actor, permission_id, record_id="", doctor_id="", details=""):
+    """Log revocation of a previously approved access permission."""
+    metadata = {
+        "permission_id": str(permission_id),
+        "record_id": str(record_id),
+        "doctor_id": str(doctor_id),
+    }
+    return log_event(
+        actor,
+        EVENT_ACCESS_REVOKED,
+        _format_details(
+            details,
+            {
+                "Permission ID": permission_id,
+                "Record ID": record_id,
+                "Doctor ID": doctor_id,
+            },
+        ),
+        metadata=metadata,
+    )
+
+
+def log_record_viewed(actor, record_id, filename="", details=""):
+    """Log retrieval/viewing of a decrypted medical record."""
+    metadata = {
+        "record_id": str(record_id),
+        "filename": str(filename),
+    }
+    return log_event(
+        actor,
+        EVENT_RECORD_VIEWED,
+        _format_details(
+            details,
+            {"Record ID": record_id, "Filename": filename},
+        ),
+        metadata=metadata,
+    )
+
+
+def log_unauthorized_access_attempt(
+    actor, target="", attempted_action="", reason="", details=""
+):
+    """Log blocked or cross-role unauthorized access attempts."""
+    metadata = {
+        "target": str(target),
+        "attempted_action": str(attempted_action),
+        "reason": str(reason),
+    }
+    return log_event(
+        actor,
+        EVENT_UNAUTHORIZED_ACCESS_ATTEMPT,
+        _format_details(
+            details,
+            {
+                "Target": target,
+                "Action": attempted_action,
+                "Reason": reason,
+            },
+        ),
+        metadata=metadata,
+    )
+
+
+def get_audit_logs():
+    """Return normalized audit log rows suitable for Streamlit tables/metrics."""
+    raw_logs = _db_get_audit_logs() or []
+    normalized = []
+    for row in raw_logs:
+        item = _row_to_dict(row)
+        extras = {
+            k: v
+            for k, v in item.items()
+            if k not in {"id", "timestamp", "actor", "event", "details"}
+        }
+        normalized.append(
+            {
+                "id": item.get("id"),
+                "timestamp": item.get("timestamp", ""),
+                "actor": item.get("actor", ""),
+                "event": item.get("event", ""),
+                "details": item.get("details", ""),
+                **extras,
+            }
+        )
+    return normalized
+
+
+def get_ledger():
+    """Return normalized hash-linked SQLite ledger entries for UI display."""
+    raw_entries = _db_get_ledger() or []
+    normalized = []
+    for row in raw_entries:
+        item = _row_to_dict(row)
+        extras = {
+            k: v
+            for k, v in item.items()
+            if k
+            not in {"id", "timestamp", "event", "data", "previous_hash", "entry_hash"}
+        }
+        normalized.append(
+            {
+                "id": item.get("id"),
+                "timestamp": item.get("timestamp", ""),
+                "event": item.get("event", ""),
+                "data": item.get("data", ""),
+                "previous_hash": item.get("previous_hash"),
+                "entry_hash": item.get("entry_hash", ""),
+                **extras,
+            }
+        )
+    return normalized
+
+
+def verify_ledger():
+    """Verify hash-chain integrity and return a UI-friendly status dictionary.
+
+    Checks both the SQLite ledger verifier from modules.database and, for
+    entries recorded with payload hashes, verifies previous_entry_hash linkage
+    and canonical SHA-256 payload digests without breaking legacy entries.
+    """
+    db_valid = bool(_db_verify_ledger())
+    entries = sorted(
+        get_ledger(),
+        key=lambda entry: entry.get("id") if isinstance(entry.get("id"), int) else -1,
+    )
+
+    invalid_entry_ids = []
+    issues = []
+
+    for idx, entry in enumerate(entries):
+        entry_id = entry.get("id")
+        entry_issues = []
+
+        if idx > 0:
+            prev_entry_hash = entries[idx - 1].get("entry_hash")
+            if (
+                "previous_hash" in entry
+                and "entry_hash" in entries[idx - 1]
+                and entry.get("previous_hash") != prev_entry_hash
+            ):
+                entry_issues.append("previous_hash does not match prior entry_hash")
+
+        raw_data = entry.get("data")
+        if isinstance(raw_data, str):
+            try:
+                parsed = json.loads(raw_data)
+            except (ValueError, TypeError):
+                parsed = None
+
+            if isinstance(parsed, dict) and "payload_hash" in parsed:
+                recorded_hash = parsed.get("payload_hash")
+                core = {k: v for k, v in parsed.items() if k != "payload_hash"}
+                if _sha256_json(core) != recorded_hash:
+                    entry_issues.append("payload_hash mismatch")
+
+                if "previous_entry_hash" in parsed:
+                    expected_prev = (
+                        GENESIS_HASH
+                        if idx == 0
+                        else (entries[idx - 1].get("entry_hash") or GENESIS_HASH)
+                    )
+                    if parsed.get("previous_entry_hash") != expected_prev:
+                        entry_issues.append(
+                            "payload previous_entry_hash does not match prior entry_hash"
+                        )
+
+        if entry_issues:
+            invalid_entry_ids.append(entry_id)
+            issues.append({"entry_id": entry_id, "reasons": entry_issues})
+
+    is_valid = db_valid and not invalid_entry_ids
+    total_entries = len(entries)
+
+    if total_entries == 0:
+        message = (
+            "Hash-linked ledger is empty (no entries recorded yet)."
+            if is_valid
+            else "Hash-linked SQLite ledger verification failed."
+        )
+    elif is_valid:
+        message = f"All {total_entries} ledger entries verified successfully."
+    elif invalid_entry_ids:
+        message = (
+            f"Tampering detected in ledger entry ID(s): {invalid_entry_ids}."
+        )
+    else:
+        message = (
+            "Hash-linked SQLite ledger verification failed "
+            "(entry hash or chain mismatch)."
+        )
+
+    return {
+        "valid": is_valid,
+        "status": "VALID" if is_valid else "INVALID",
+        "total_entries": total_entries,
+        "checked_entries": total_entries,
+        "invalid_entry_ids": invalid_entry_ids,
+        "issues": issues,
+        "message": message,
+        "storage_type": LEDGER_STORAGE_TYPE,
+    }
 
 
 def get_all_logs():
+    """Backwards-compatible alias for get_audit_logs()."""
     return get_audit_logs()
 
 
 def get_blockchain():
+    """Backwards-compatible alias for get_ledger() (hash-linked SQLite ledger)."""
     return get_ledger()
 
 
 def verify_blockchain():
-    return verify_ledger()
+    """Backwards-compatible boolean verifier for the hash-linked SQLite ledger."""
+    return verify_ledger()["valid"]
 
 
 def get_audit_summary():
-    logs = get_all_logs()
+    """Return high-level metrics and recent events for the Auditor dashboard."""
+    logs = get_audit_logs()
+    ledger_status = verify_ledger()
 
     return {
         "total_events": len(logs),
-        "ledger_valid": verify_blockchain(),
-        "recent_events": logs[:5]
+        "total_ledger_entries": ledger_status["total_entries"],
+        "ledger_valid": ledger_status["valid"],
+        "ledger_status": ledger_status["status"],
+        "storage_type": LEDGER_STORAGE_TYPE,
+        "recent_events": logs[:5],
     }
 
 
 def verify_file_integrity(record_id):
+    """Verify an encrypted medical record's stored SHA-256 hash."""
     from modules.storage import verify_record
 
     return verify_record(record_id)
