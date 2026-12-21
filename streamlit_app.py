@@ -15,12 +15,13 @@ from modules.authenticator import (
     is_lockout_active,
     is_valid_otp_format,
 )
-from modules.audit import log_event
-from modules.cadac import evaluate_access
+from modules.audit import log_event, verify_ledger as verify_audit_ledger
+from modules.cadac import authorize_permission_action, evaluate_access
 from modules.database import (
     authenticate,
     create_auth_session,
     disable_user_totp,
+    get_active_permissions,
     get_all_patients,
     get_all_records,
     get_all_users_security_overview,
@@ -28,7 +29,9 @@ from modules.database import (
     get_auth_session,
     get_ledger,
     get_patient_records,
+    get_pending_requests,
     get_permissions,
+    get_record,
     get_user_by_id,
     get_user_totp_state,
     has_access,
@@ -68,10 +71,15 @@ def _init_session_state():
     """Initialize authentication and 2FA workflow session state keys."""
     st.session_state.setdefault("auth_token", None)
     st.session_state.setdefault("user", None)
+    st.session_state.setdefault("user_id", None)
+    st.session_state.setdefault("username", None)
+    st.session_state.setdefault("role", None)
+    st.session_state.setdefault("authenticated", False)
     st.session_state.setdefault("pending_totp_secret", None)
     st.session_state.setdefault("pending_totp_user_id", None)
     st.session_state.setdefault("patient_2fa_setup_active", False)
     st.session_state.setdefault("mandatory_enroll_logged_for", None)
+    st.session_state.setdefault("doctor_request_feedback", None)
 
 
 _init_session_state()
@@ -89,12 +97,8 @@ def record_event(actor, event, details=""):
 
 
 def _clear_auth_state():
-    st.session_state.auth_token = None
-    st.session_state.user = None
-    st.session_state.pending_totp_secret = None
-    st.session_state.pending_totp_user_id = None
-    st.session_state.patient_2fa_setup_active = False
-    st.session_state.mandatory_enroll_logged_for = None
+    st.session_state.clear()
+    _init_session_state()
 
 
 def logout(log_audit=True):
@@ -122,6 +126,10 @@ def resolve_auth_context():
     token = st.session_state.get("auth_token")
     if not token:
         st.session_state.user = None
+        st.session_state.user_id = None
+        st.session_state.username = None
+        st.session_state.role = None
+        st.session_state.authenticated = False
         return "unauthenticated", None
 
     session_row = get_auth_session(token)
@@ -135,18 +143,24 @@ def resolve_auth_context():
         _clear_auth_state()
         return "unauthenticated", None
 
-    # Keep display user synchronized with the authoritative database record.
+    # Keep display/session identity fields synchronized with the authoritative DB record.
     st.session_state.user = db_user
+    st.session_state.user_id = db_user["id"]
+    st.session_state.username = db_user["username"]
+    st.session_state.role = db_user["role"]
 
     mandatory = is_2fa_mandatory(db_user["role"])
     enrolled_and_enabled = bool(db_user["totp_enabled"]) and bool(db_user["totp_enrolled"])
 
     if mandatory and not enrolled_and_enabled:
+        st.session_state.authenticated = False
         return "mandatory_enroll", db_user
 
     if (mandatory or bool(db_user["totp_enabled"])) and not session_row.get("otp_verified"):
+        st.session_state.authenticated = False
         return "verify_otp", db_user
 
+    st.session_state.authenticated = True
     return "authenticated", db_user
 
 
@@ -418,11 +432,12 @@ def render_pending_sidebar(user, stage_label):
     st.sidebar.warning(f"Verification required: {stage_label}")
     st.sidebar.write(f"User: {user['full_name']}")
     st.sidebar.write(f"Role: {user['role'].upper()}")
-    st.sidebar.button(
+    if st.sidebar.button(
         "Cancel and sign out",
-        on_click=logout,
+        key="pending_logout_btn",
         width="stretch",
-    )
+    ):
+        logout()
 
 
 def _render_audit_logs_tab():
@@ -437,12 +452,15 @@ def _render_audit_logs_tab():
         st.info("No audit events recorded.")
 
 
-def _render_ledger_tab():
-    valid = verify_ledger()
-    if valid:
-        st.success("Blockchain Ledger: VALID")
+def _render_ledger_tab(key_prefix="auditor"):
+    if st.button("Verify Ledger", key=f"{key_prefix}_verify_ledger_btn", type="primary"):
+        st.rerun()
+
+    ledger_check = verify_audit_ledger()
+    if ledger_check.get("valid"):
+        st.success(f"Blockchain Ledger: VALID — {ledger_check.get('message', '')}")
     else:
-        st.error("Blockchain Ledger: INVALID")
+        st.error(f"Blockchain Ledger: INVALID — {ledger_check.get('message', '')}")
 
     ledger = get_ledger()
     st.metric("Total Ledger Entries", len(ledger))
@@ -797,18 +815,50 @@ elif user.get("totp_enabled"):
 else:
     st.sidebar.caption("2FA: Disabled (Optional)")
 
-st.sidebar.button(
+if st.sidebar.button(
     "Logout",
-    on_click=logout,
+    key="sidebar_logout_btn",
     width="stretch",
-)
+):
+    logout()
 
 
-# ==================================
-# PATIENT DASHBOARD
-# ==================================
+def _require_role(expected_role, current_stage, current_user):
+    """Enforce strict single-role access on every dashboard section."""
+    if (
+        current_stage != "authenticated"
+        or not isinstance(current_user, dict)
+        or current_user.get("role") != expected_role
+    ):
+        st.error(f"Access denied: {expected_role.capitalize()} session required.")
+        st.stop()
 
-if user["role"] == "patient":
+
+def _apply_patient_consent_action(current_user, perm_row, action, new_status, audit_event):
+    record = get_record(perm_row["record_id"])
+    authz = authorize_permission_action(current_user, record, action, permission=perm_row)
+    if not authz.get("allowed"):
+        record_event(
+            current_user["id"],
+            "ACCESS_DENIED",
+            f"Permission ID: {perm_row['id']} | {authz.get('reason', 'Unauthorized consent action')}",
+        )
+        st.error(authz.get("reason", "Unauthorized action."))
+        return
+
+    if update_permission(perm_row["id"], new_status, patient_id=current_user["id"]):
+        record_event(
+            current_user["id"],
+            audit_event,
+            f"Permission ID: {perm_row['id']} | Record ID: {perm_row['record_id']} | Doctor: {perm_row['doctor_id']}",
+        )
+        st.rerun()
+    else:
+        st.error(f"Unable to {action} request.")
+
+
+def render_patient_dashboard(current_user):
+    _require_role("patient", auth_stage, current_user)
 
     st.header("👤 Patient Dashboard")
 
@@ -816,12 +866,7 @@ if user["role"] == "patient":
         ["Upload Medical Record", "My Records", "Manage Consent", "Security Settings"]
     )
 
-    # ----------------------------------
-    # UPLOAD
-    # ----------------------------------
-
     with upload_page:
-
         st.subheader("Upload Medical Document")
 
         uploaded_file = st.file_uploader(
@@ -830,46 +875,36 @@ if user["role"] == "patient":
         )
 
         if uploaded_file:
-
             st.write("Filename:", uploaded_file.name)
             st.write("File size:", uploaded_file.size, "bytes")
 
             if st.button("Encrypt and Upload"):
-
                 try:
                     result = store_record(
-                        user["id"],
+                        current_user["id"],
                         uploaded_file.name,
                         uploaded_file.getvalue(),
                     )
 
                     record_event(
-                        user["id"],
+                        current_user["id"],
                         "RECORD_UPLOADED",
                         f"Record ID: {result['id']}",
                     )
 
                     st.success("Medical record encrypted and stored!")
-
                     st.write("Record ID:", result["id"])
                     st.write("SHA-256:", result["hash"])
                     st.write("Storage ID:", result["cid"])
-
                 except Exception as e:
                     st.error(f"Upload failed: {e}")
 
-    # ----------------------------------
-    # MY RECORDS
-    # ----------------------------------
-
     with records_page:
-
         st.subheader("My Medical Records")
 
-        records = get_patient_records(user["id"])
+        records = get_patient_records(current_user["id"])
 
         if records:
-
             st.dataframe(
                 pd.DataFrame(records)[
                     ["id", "filename", "file_hash", "created_at"]
@@ -884,232 +919,196 @@ if user["role"] == "patient":
             )
 
             if st.button("Verify Record Integrity"):
-
-                valid = verify_record(selected_record["id"])
-
-                if valid:
+                if verify_record(selected_record["id"]):
                     st.success("Record integrity verified successfully")
                 else:
                     st.error("Integrity verification failed!")
-
         else:
             st.info("You have not uploaded any records yet.")
 
-    # ----------------------------------
-    # CONSENT MANAGEMENT
-    # ----------------------------------
-
     with consent_page:
+        st.subheader("Pending Access Requests")
+        pending_requests = get_pending_requests(current_user["id"])
 
-        st.subheader("Doctor Access Requests")
-
-        requests = get_permissions(patient_id=user["id"])
-
-        if requests:
-
-            for req in requests:
-
+        if pending_requests:
+            for req in pending_requests:
+                doctor_label = req.get("doctor_name") or req["doctor_id"]
                 with st.container(border=True):
+                    st.write(f"**Record:** {req['filename']} (`{req['record_id']}`)")
+                    st.write(f"**Doctor:** {doctor_label} (`{req['doctor_id']}`)")
+                    st.write(f"**Requested At:** {req['created_at']}")
 
-                    st.write("Record:", req["filename"])
-                    st.write("Doctor ID:", req["doctor_id"])
-                    st.write("Status:", req["status"].upper())
-
-                    if req["status"] == "pending":
-
-                        col1, col2 = st.columns(2)
-
-                        with col1:
-
-                            if st.button(
-                                "Approve",
-                                key=f"approve_{req['id']}",
-                            ):
-
-                                update_permission(
-                                    req["id"],
-                                    "approved",
-                                )
-
-                                record_event(
-                                    user["id"],
-                                    "CONSENT_APPROVED",
-                                    f"Permission ID: {req['id']}",
-                                )
-
-                                st.rerun()
-
-                        with col2:
-
-                            if st.button(
-                                "Deny",
-                                key=f"deny_{req['id']}",
-                            ):
-
-                                update_permission(
-                                    req["id"],
-                                    "denied",
-                                )
-
-                                record_event(
-                                    user["id"],
-                                    "CONSENT_DENIED",
-                                    f"Permission ID: {req['id']}",
-                                )
-
-                                st.rerun()
-
-                    elif req["status"] == "approved":
-
+                    col1, col2 = st.columns(2)
+                    with col1:
                         if st.button(
-                            "Revoke Access",
-                            key=f"revoke_{req['id']}",
+                            "Approve",
+                            key=f"approve_{req['id']}",
+                            type="primary",
+                            width="stretch",
                         ):
-
-                            update_permission(
-                                req["id"],
-                                "revoked",
+                            _apply_patient_consent_action(
+                                current_user, req, "approve", "approved", "CONSENT_APPROVED"
                             )
 
-                            record_event(
-                                user["id"],
-                                "CONSENT_REVOKED",
-                                f"Permission ID: {req['id']}",
+                    with col2:
+                        if st.button(
+                            "Deny",
+                            key=f"deny_{req['id']}",
+                            width="stretch",
+                        ):
+                            _apply_patient_consent_action(
+                                current_user, req, "deny", "denied", "CONSENT_DENIED"
                             )
-
-                            st.rerun()
-
         else:
-            st.info("No doctor access requests yet.")
+            st.info("No pending access requests.")
 
-    # ----------------------------------
-    # SECURITY SETTINGS
-    # ----------------------------------
+        st.divider()
+        st.subheader("Approved / Active Access")
+        active_permissions = get_active_permissions(current_user["id"])
+
+        if active_permissions:
+            for perm in active_permissions:
+                doctor_label = perm.get("doctor_name") or perm["doctor_id"]
+                with st.container(border=True):
+                    st.write(f"**Record:** {perm['filename']} (`{perm['record_id']}`)")
+                    st.write(f"**Doctor:** {doctor_label} (`{perm['doctor_id']}`)")
+                    st.write(f"**Granted At:** {perm['created_at']}")
+
+                    if st.button(
+                        "Revoke",
+                        key=f"revoke_{perm['id']}",
+                        width="content",
+                    ):
+                        _apply_patient_consent_action(
+                            current_user, perm, "revoke", "revoked", "CONSENT_REVOKED"
+                        )
+        else:
+            st.info("No active approved access grants.")
 
     with security_page:
-        render_security_settings(user)
+        render_security_settings(current_user)
 
 
-# ==================================
-# DOCTOR DASHBOARD
-# ==================================
-
-elif user["role"] == "doctor":
+def render_doctor_dashboard(current_user):
+    _require_role("doctor", auth_stage, current_user)
 
     st.header("🩺 Doctor Dashboard")
 
     request_page, access_page, security_page = st.tabs(
-        ["Request Patient Records", "Approved Records", "Security Settings"]
+        ["Request Patient Records", "Access & Retrieve Records", "Security Settings"]
     )
 
-    # ----------------------------------
-    # REQUEST RECORDS
-    # ----------------------------------
+    records = get_all_records()
+    permissions = get_permissions(doctor_id=current_user["id"])
+    perm_by_record = {p["record_id"]: p for p in permissions}
 
     with request_page:
-
         st.subheader("Available Patient Records")
 
-        records = get_all_records()
+        feedback = st.session_state.pop("doctor_request_feedback", None)
+        if feedback:
+            level, msg = feedback
+            if level == "success":
+                st.success(msg)
+            else:
+                st.warning(msg)
 
         if records:
+            status_rows = [
+                {
+                    "Record ID": r["id"],
+                    "Patient ID": r["patient_id"],
+                    "Filename": r["filename"],
+                    "Access Status": (
+                        perm_by_record[r["id"]]["status"].upper()
+                        if r["id"] in perm_by_record
+                        else "NOT REQUESTED"
+                    ),
+                }
+                for r in records
+            ]
+            st.dataframe(
+                pd.DataFrame(status_rows),
+                alt="Patient records and current doctor access status",
+            )
 
             selected = st.selectbox(
                 "Choose a medical record",
                 records,
-                format_func=lambda r:
-                    r["filename"] + " | " + r["patient_id"],
+                format_func=lambda r: (
+                    f"{r['filename']} | Patient: {r['patient_id']} | "
+                    f"Status: {perm_by_record[r['id']]['status'].upper() if r['id'] in perm_by_record else 'NOT REQUESTED'}"
+                ),
+                key="doctor_request_record_select",
             )
 
-            if st.button("Request Patient Consent"):
-
+            if st.button("Request Patient Consent", key="doctor_request_btn"):
                 success, message = request_access(
                     selected["id"],
                     selected["patient_id"],
-                    user["id"],
+                    current_user["id"],
                 )
 
                 if success:
-
                     record_event(
-                        user["id"],
+                        current_user["id"],
                         "ACCESS_REQUESTED",
-                        f"Record ID: {selected['id']}",
+                        f"Record ID: {selected['id']} | Patient: {selected['patient_id']} | {message}",
                     )
-
-                    st.success(message)
-
+                    st.session_state.doctor_request_feedback = ("success", message)
+                    st.rerun()
                 else:
                     st.warning(message)
-
         else:
             st.info("No patient records are available.")
 
-    # ----------------------------------
-    # APPROVED RECORDS
-    # ----------------------------------
-
     with access_page:
+        st.subheader("Authorize & Retrieve Medical Records")
 
-        st.subheader("Approved Medical Records")
-
-        permissions = get_permissions(
-            doctor_id=user["id"]
-        )
-
-        approved = [
-            p for p in permissions
-            if p["status"] == "approved"
-        ]
-
-        if approved:
-
-            selected_permission = st.selectbox(
-                "Choose an approved record",
-                approved,
-                format_func=lambda p:
-                    p["filename"] + " | " + p["patient_id"],
+        if records:
+            selected_record_ref = st.selectbox(
+                "Choose a record to authorize and retrieve",
+                records,
+                format_func=lambda r: (
+                    f"{r['filename']} | Patient: {r['patient_id']} | "
+                    f"Status: {perm_by_record[r['id']]['status'].upper() if r['id'] in perm_by_record else 'NOT REQUESTED'}"
+                ),
+                key="doctor_retrieve_record_select",
             )
 
-            if st.button("Authorize and Retrieve Record"):
-
-                record = next(
-                    (
-                        r for r in get_all_records()
-                        if r["id"] == selected_permission["record_id"]
-                    ),
-                    None,
-                )
-
+            if st.button("Authorize and Retrieve Record", key="doctor_retrieve_btn"):
+                record = get_record(selected_record_ref["id"])
                 if not record:
                     st.error("Record not found.")
-
-                elif not has_access(
-                    record["id"],
-                    user["id"],
-                ):
-                    st.error("Permission has been revoked or denied.")
-
                 else:
+                    latest_permissions = get_permissions(doctor_id=current_user["id"])
+                    permission = next(
+                        (p for p in latest_permissions if p["record_id"] == record["id"]),
+                        None,
+                    )
+                    perm_status = permission["status"] if permission else "not_requested"
 
-                    permission = {
-                        **selected_permission,
-                        "patient_id": record["patient_id"],
-                    }
+                    # Enforce backend DB approval state before CADAC evaluation.
+                    if permission is not None and not has_access(record["id"], current_user["id"]):
+                        permission = {
+                            **permission,
+                            "status": "revoked" if permission["status"] == "approved" else permission["status"],
+                        }
 
                     decision = evaluate_access(
-                        user,
+                        current_user,
                         record,
                         permission,
                         {"purpose": "treatment"},
+                        required_role="doctor",
                     )
 
                     st.write("CADAC Decision:", decision["reason"])
 
                     trust = calculate_trust(
-                        verified=False,
-                        successful_accesses=0,
-                        denied_attempts=0,
+                        verified=True,
+                        successful_accesses=1 if decision["allowed"] else 0,
+                        denied_attempts=0 if decision["allowed"] else 1,
                         suspicious_activity=0,
                     )
 
@@ -1119,18 +1118,33 @@ elif user["role"] == "doctor":
                     )
 
                     if decision["allowed"]:
-
-                        data = retrieve_record(record["id"])
+                        data = retrieve_record(
+                            record["id"],
+                            user=current_user,
+                            permission=permission,
+                            context={"purpose": "treatment"},
+                            required_role="doctor",
+                        )
 
                         if data is not None:
-
                             record_event(
-                                user["id"],
+                                current_user["id"],
                                 "RECORD_RETRIEVED",
                                 f"Record ID: {record['id']}",
                             )
 
                             st.success("Access granted!")
+
+                            if record["filename"].lower().endswith(".txt"):
+                                try:
+                                    st.text_area(
+                                        "Decrypted record preview",
+                                        value=data.decode("utf-8", errors="replace"),
+                                        height=180,
+                                        disabled=True,
+                                    )
+                                except Exception:
+                                    pass
 
                             st.download_button(
                                 "Download Decrypted Medical Record",
@@ -1138,38 +1152,24 @@ elif user["role"] == "doctor":
                                 file_name=record["filename"],
                                 mime="application/octet-stream",
                             )
-
                         else:
-                            st.error(
-                                "Record retrieval or integrity verification failed."
-                            )
-
+                            st.error("Record retrieval or integrity verification failed.")
                     else:
-
                         record_event(
-                            user["id"],
+                            current_user["id"],
                             "ACCESS_DENIED",
-                            decision["reason"],
+                            f"Record ID: {record['id']} | Status: {perm_status} | {decision['reason']}",
                         )
-
-                        st.error("Access denied.")
-
+                        st.error(f"Access denied: {decision['reason']}")
         else:
-            st.info("No approved medical records available.")
-
-    # ----------------------------------
-    # SECURITY SETTINGS
-    # ----------------------------------
+            st.info("No medical records are available.")
 
     with security_page:
-        render_security_settings(user)
+        render_security_settings(current_user)
 
 
-# ==================================
-# AUDITOR DASHBOARD
-# ==================================
-
-elif user["role"] == "auditor":
+def render_auditor_dashboard(current_user):
+    _require_role("auditor", auth_stage, current_user)
 
     st.header("🔍 Auditor Dashboard")
 
@@ -1181,20 +1181,17 @@ elif user["role"] == "auditor":
         _render_audit_logs_tab()
 
     with ledger_tab:
-        _render_ledger_tab()
+        _render_ledger_tab("auditor")
 
     with records_tab:
         _render_record_integrity_tab("auditor")
 
     with security_tab:
-        render_security_settings(user)
+        render_security_settings(current_user)
 
 
-# ==================================
-# ADMIN DASHBOARD
-# ==================================
-
-elif user["role"] == "admin":
+def render_admin_dashboard(current_user):
+    _require_role("admin", auth_stage, current_user)
 
     st.header("🛡️ Administrator Dashboard")
 
@@ -1241,15 +1238,27 @@ elif user["role"] == "admin":
         _render_audit_logs_tab()
 
     with ledger_tab:
-        _render_ledger_tab()
+        _render_ledger_tab("admin")
 
     with records_tab:
         _render_record_integrity_tab("admin")
 
     with security_tab:
-        render_security_settings(user)
+        render_security_settings(current_user)
 
 
+# ==================================
+# ROLE-LOCKED DASHBOARD ROUTING
+# ==================================
+
+if user["role"] == "patient":
+    render_patient_dashboard(user)
+elif user["role"] == "doctor":
+    render_doctor_dashboard(user)
+elif user["role"] == "auditor":
+    render_auditor_dashboard(user)
+elif user["role"] == "admin":
+    render_admin_dashboard(user)
 else:
     st.error("Unsupported user role.")
 
