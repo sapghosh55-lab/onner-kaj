@@ -1,0 +1,18 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Node
+node_modules/
+
+# Runtime and sensitive data
+Blockchain-EHR/database/encryption.key
+Blockchain-EHR/database/*.db
+Blockchain-EHR/uploads/
+.env
