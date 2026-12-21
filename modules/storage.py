@@ -3,6 +3,7 @@ import uuid
 import hashlib
 from pathlib import Path
 
+from modules.cadac import evaluate_access
 from modules.security import encrypt_file, decrypt_file
 from modules.database import add_record, get_record
 
@@ -53,10 +54,26 @@ def store_record(patient_id, filename, file_bytes):
     }
 
 
-def retrieve_record(record_id):
+def retrieve_record(
+    record_id,
+    user=None,
+    permission=None,
+    context=None,
+    required_role=None,
+):
     record = get_record(record_id)
 
     if not record:
+        return None
+
+    decision = evaluate_access(
+        user,
+        record,
+        permission=permission,
+        context=context,
+        required_role=required_role,
+    )
+    if not decision.get("allowed"):
         return None
 
     file_path = Path(record["filepath"])
