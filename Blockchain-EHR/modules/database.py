@@ -1,9 +1,10 @@
-
-import sqlite3
 import hashlib
+import json
 import secrets
-from pathlib import Path
+import sqlite3
+from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / "database" / "ehr.db"
@@ -17,6 +18,16 @@ def connect():
     return conn
 
 
+@contextmanager
+def _session():
+    con = connect()
+    try:
+        with con:
+            yield con
+    finally:
+        con.close()
+
+
 def hash_password(password, salt=None):
     salt = salt or secrets.token_hex(16)
     hashed = hashlib.pbkdf2_hmac(
@@ -26,14 +37,16 @@ def hash_password(password, salt=None):
 
 
 def verify_password(password, stored):
-    salt, _ = stored.split(":")
+    if not password or not stored or ":" not in stored:
+        return False
+    salt, _ = stored.split(":", 1)
     return secrets.compare_digest(
         hash_password(password, salt), stored
     )
 
 
 def init_db():
-    with connect() as con:
+    with _session() as con:
         con.executescript("""
         CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
@@ -100,9 +113,15 @@ def init_db():
 
 
 def register_patient(name, username, password):
-    with connect() as con:
+    clean_name = (name or "").strip()
+    clean_username = (username or "").strip()
+
+    if not clean_name or not clean_username or not password:
+        return False, "Name, username, and password are required."
+
+    with _session() as con:
         if con.execute(
-            "SELECT id FROM users WHERE username=?", (username,)
+            "SELECT id FROM users WHERE username=?", (clean_username,)
         ).fetchone():
             return False, "Username already exists."
 
@@ -110,13 +129,24 @@ def register_patient(name, username, password):
             "SELECT COUNT(*) FROM users WHERE role='patient'"
         ).fetchone()[0]
 
-        patient_id = f"P{count + 1:03d}"
+        index = count + 1
+        patient_id = f"P{index:03d}"
+        while con.execute(
+            "SELECT id FROM users WHERE id=?", (patient_id,)
+        ).fetchone():
+            index += 1
+            patient_id = f"P{index:03d}"
 
         try:
             con.execute(
                 "INSERT INTO users VALUES (?, ?, ?, ?, ?)",
-                (patient_id, name, username,
-                 hash_password(password), "patient")
+                (
+                    patient_id,
+                    clean_name,
+                    clean_username,
+                    hash_password(password),
+                    "patient",
+                ),
             )
             return True, patient_id
         except sqlite3.Error as e:
@@ -124,19 +154,25 @@ def register_patient(name, username, password):
 
 
 def authenticate(username, password):
-    with connect() as con:
+    clean_username = (username or "").strip()
+    if not clean_username or not password:
+        return None
+
+    with _session() as con:
         user = con.execute(
-            "SELECT * FROM users WHERE username=?", (username,)
+            "SELECT * FROM users WHERE username=?", (clean_username,)
         ).fetchone()
 
         if user and verify_password(password, user["password_hash"]):
-            return dict(user)
+            result = dict(user)
+            result.pop("password_hash", None)
+            return result
 
     return None
 
 
 def get_user(user_id):
-    with connect() as con:
+    with _session() as con:
         row = con.execute(
             "SELECT id, full_name, username, role FROM users WHERE id=?",
             (user_id,)
@@ -145,25 +181,32 @@ def get_user(user_id):
 
 
 def get_all_patients():
-    with connect() as con:
+    with _session() as con:
         rows = con.execute(
-            "SELECT id, full_name FROM users WHERE role='patient'"
+            "SELECT id, full_name FROM users WHERE role='patient' ORDER BY id"
         ).fetchall()
         return [dict(r) for r in rows]
 
 
 def add_record(record_id, patient_id, filename, filepath, file_hash, cid):
-    with connect() as con:
+    with _session() as con:
         con.execute(
             """INSERT INTO records
             VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (record_id, patient_id, filename, filepath,
-             file_hash, cid, datetime.now().isoformat())
+            (
+                record_id,
+                patient_id,
+                filename,
+                filepath,
+                file_hash,
+                cid,
+                datetime.now().isoformat(),
+            ),
         )
 
 
 def get_record(record_id):
-    with connect() as con:
+    with _session() as con:
         row = con.execute(
             "SELECT * FROM records WHERE id=?", (record_id,)
         ).fetchone()
@@ -171,7 +214,7 @@ def get_record(record_id):
 
 
 def get_patient_records(patient_id):
-    with connect() as con:
+    with _session() as con:
         rows = con.execute(
             "SELECT * FROM records WHERE patient_id=? ORDER BY created_at DESC",
             (patient_id,)
@@ -180,15 +223,15 @@ def get_patient_records(patient_id):
 
 
 def get_all_records():
-    with connect() as con:
+    with _session() as con:
         rows = con.execute(
-            "SELECT id, patient_id, filename, cid, created_at FROM records"
+            "SELECT id, patient_id, filename, cid, created_at FROM records ORDER BY created_at DESC"
         ).fetchall()
         return [dict(r) for r in rows]
 
 
 def request_access(record_id, patient_id, doctor_id):
-    with connect() as con:
+    with _session() as con:
         existing = con.execute(
             """SELECT id, status FROM permissions
             WHERE record_id=? AND doctor_id=?""",
@@ -224,7 +267,9 @@ def get_permissions(patient_id=None, doctor_id=None):
         query += " AND p.doctor_id=?"
         params.append(doctor_id)
 
-    with connect() as con:
+    query += " ORDER BY p.created_at DESC, p.id DESC"
+
+    with _session() as con:
         rows = con.execute(query, params).fetchall()
         return [dict(r) for r in rows]
 
@@ -233,16 +278,16 @@ def update_permission(permission_id, status):
     if status not in ("approved", "denied", "revoked"):
         return False
 
-    with connect() as con:
-        con.execute(
+    with _session() as con:
+        cur = con.execute(
             "UPDATE permissions SET status=? WHERE id=?",
             (status, permission_id)
         )
-    return True
+    return cur.rowcount > 0
 
 
 def has_access(record_id, doctor_id):
-    with connect() as con:
+    with _session() as con:
         row = con.execute(
             """SELECT id FROM permissions
             WHERE record_id=? AND doctor_id=? AND status='approved'""",
@@ -252,7 +297,7 @@ def has_access(record_id, doctor_id):
 
 
 def add_audit(actor, event, details=""):
-    with connect() as con:
+    with _session() as con:
         con.execute(
             """INSERT INTO audit_logs
             (actor, event, details, timestamp)
@@ -262,7 +307,7 @@ def add_audit(actor, event, details=""):
 
 
 def get_audit_logs():
-    with connect() as con:
+    with _session() as con:
         rows = con.execute(
             "SELECT * FROM audit_logs ORDER BY id DESC"
         ).fetchall()
@@ -270,9 +315,7 @@ def get_audit_logs():
 
 
 def add_ledger_entry(event, data):
-    import json
-
-    with connect() as con:
+    with _session() as con:
         previous = con.execute(
             "SELECT entry_hash FROM ledger ORDER BY id DESC LIMIT 1"
         ).fetchone()
@@ -295,7 +338,7 @@ def add_ledger_entry(event, data):
 
 
 def get_ledger():
-    with connect() as con:
+    with _session() as con:
         rows = con.execute(
             "SELECT * FROM ledger ORDER BY id DESC"
         ).fetchall()
@@ -303,9 +346,7 @@ def get_ledger():
 
 
 def verify_ledger():
-    import json
-
-    with connect() as con:
+    with _session() as con:
         rows = con.execute(
             "SELECT * FROM ledger ORDER BY id"
         ).fetchall()
@@ -313,7 +354,7 @@ def verify_ledger():
     previous_hash = "GENESIS"
 
     for row in rows:
-        if row["previous_hash"] != previous_hash:
+        if not secrets.compare_digest(row["previous_hash"], previous_hash):
             return False
 
         payload = json.dumps(
@@ -323,7 +364,7 @@ def verify_ledger():
         )
         expected = hashlib.sha256(payload.encode()).hexdigest()
 
-        if expected != row["entry_hash"]:
+        if not secrets.compare_digest(expected, row["entry_hash"]):
             return False
 
         previous_hash = row["entry_hash"]
