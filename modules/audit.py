@@ -6,7 +6,12 @@ not a decentralized blockchain.
 
 import hashlib
 import json
+import os
 import threading
+from pathlib import Path
+
+import requests
+from dotenv import load_dotenv
 
 from modules.database import (
     add_audit,
@@ -15,6 +20,9 @@ from modules.database import (
     get_ledger as _db_get_ledger,
     verify_ledger as _db_verify_ledger,
 )
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env", override=False)
 
 # Canonical workflow event names
 EVENT_RECORD_UPLOADED = "record_uploaded"
@@ -28,6 +36,82 @@ EVENT_UNAUTHORIZED_ACCESS_ATTEMPT = "unauthorized_access_attempt"
 GENESIS_HASH = "GENESIS"
 LEDGER_STORAGE_TYPE = "hash-linked SQLite ledger"
 _AUDIT_LOCK = threading.RLock()
+
+
+def get_blockchain_status() -> dict:
+    """Return honest status of SQLite hash-chain vs Hyperledger Fabric Gateway."""
+    gateway_url = os.environ.get("FABRIC_GATEWAY_URL", "").strip().rstrip("/")
+    channel = os.environ.get("FABRIC_CHANNEL", "ehr-channel").strip() or "ehr-channel"
+    chaincode = os.environ.get("FABRIC_CHAINCODE", "ehr_audit").strip() or "ehr_audit"
+
+    if not gateway_url:
+        return {
+            "fabric_configured": False,
+            "fabric_reachable": False,
+            "backend": "Local SQLite Hash Chain (Hyperledger Fabric not configured)",
+            "channel": channel,
+            "chaincode": chaincode,
+        }
+
+    headers = {}
+    token = os.environ.get("FABRIC_API_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    reachable = False
+    try:
+        resp = requests.get(f"{gateway_url}/health", headers=headers, timeout=3)
+        reachable = resp.status_code == 200
+    except Exception:
+        reachable = False
+
+    return {
+        "fabric_configured": True,
+        "fabric_reachable": reachable,
+        "backend": (
+            f"Hyperledger Fabric Gateway ({channel}/{chaincode})"
+            if reachable
+            else "Hyperledger Fabric Gateway (configured but unreachable; SQLite fallback active)"
+        ),
+        "channel": channel,
+        "chaincode": chaincode,
+    }
+
+
+def _submit_to_fabric_gateway(ledger_payload: dict) -> str | None:
+    gateway_url = os.environ.get("FABRIC_GATEWAY_URL", "").strip().rstrip("/")
+    if not gateway_url:
+        return None
+
+    headers = {"Content-Type": "application/json"}
+    token = os.environ.get("FABRIC_API_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    channel = os.environ.get("FABRIC_CHANNEL", "ehr-channel").strip() or "ehr-channel"
+    chaincode = os.environ.get("FABRIC_CHAINCODE", "ehr_audit").strip() or "ehr_audit"
+    body = {
+        "channel": channel,
+        "chaincode": chaincode,
+        "function": "RecordAuditEvent",
+        "payload": ledger_payload,
+    }
+
+    try:
+        resp = requests.post(
+            f"{gateway_url}/transactions",
+            headers=headers,
+            json=body,
+            timeout=5,
+        )
+        if resp.status_code in (200, 201, 202):
+            return resp.json().get("tx_id")
+    except Exception:
+        if os.environ.get("FABRIC_STRICT", "").strip().lower() == "true":
+            raise
+    if os.environ.get("FABRIC_STRICT", "").strip().lower() == "true":
+        raise RuntimeError("Hyperledger Fabric gateway rejected or failed transaction submission.")
+    return None
 
 
 def _row_to_dict(row):
@@ -97,14 +181,18 @@ def log_event(actor, event, details="", metadata=None):
 
         add_audit(normalized_actor, normalized_event, normalized_details)
         add_ledger_entry(normalized_event, _canonical_json(ledger_payload))
+        fabric_tx_id = _submit_to_fabric_gateway(ledger_payload)
 
-    return {
+    result = {
         "actor": normalized_actor,
         "event": normalized_event,
         "details": normalized_details,
         "previous_entry_hash": previous_entry_hash,
         "payload_hash": payload_hash,
     }
+    if fabric_tx_id:
+        result["fabric_tx_id"] = fabric_tx_id
+    return result
 
 
 def log_record_uploaded(actor, record_id, filename="", file_hash="", details=""):

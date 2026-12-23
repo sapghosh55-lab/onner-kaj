@@ -7,7 +7,17 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from modules.authenticator import is_2fa_mandatory, is_lockout_active
+from modules.authenticator import (
+    decrypt_totp_secret,
+    encrypt_totp_secret,
+    is_2fa_mandatory,
+    is_lockout_active,
+)
+from modules.zkp import (
+    create_schnorr_proof,
+    generate_zkp_keypair,
+    verify_schnorr_proof,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / "database" / "ehr.db"
@@ -95,10 +105,38 @@ def _migrate_users_table(con):
         ("last_totp_timestep", "INTEGER DEFAULT NULL"),
         ("password_failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
         ("password_locked_until", "TEXT DEFAULT NULL"),
+        ("zkp_public_key", "TEXT DEFAULT NULL"),
+        ("zkp_witness_enc", "TEXT DEFAULT NULL"),
     ]
     for col_name, col_def in migrations:
         if col_name not in existing_cols:
             con.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+
+
+def _migrate_records_table(con):
+    """Safely add record_type metadata column to existing records table."""
+    existing_cols = {
+        row["name"]
+        for row in con.execute("PRAGMA table_info(records)").fetchall()
+    }
+    if "record_type" not in existing_cols:
+        con.execute("ALTER TABLE records ADD COLUMN record_type TEXT DEFAULT 'General'")
+
+
+def _migrate_permissions_table(con):
+    """Safely add access-expiration columns to existing permissions table."""
+    existing_cols = {
+        row["name"]
+        for row in con.execute("PRAGMA table_info(permissions)").fetchall()
+    }
+    migrations = [
+        ("expires_at", "TEXT DEFAULT NULL"),
+        ("duration_hours", "REAL DEFAULT NULL"),
+        ("updated_at", "TEXT DEFAULT NULL"),
+    ]
+    for col_name, col_def in migrations:
+        if col_name not in existing_cols:
+            con.execute(f"ALTER TABLE permissions ADD COLUMN {col_name} {col_def}")
 
 
 def _sanitize_user(row):
@@ -117,6 +155,7 @@ def _sanitize_user(row):
         "otp_locked_until": row["otp_locked_until"] if "otp_locked_until" in keys else None,
         "password_failed_attempts": int(row["password_failed_attempts"] or 0) if "password_failed_attempts" in keys else 0,
         "password_locked_until": row["password_locked_until"] if "password_locked_until" in keys else None,
+        "has_zkp": bool(row["zkp_public_key"]) if "zkp_public_key" in keys else False,
     }
 
 
@@ -184,9 +223,39 @@ def init_db():
             expires_at TEXT NOT NULL,
             revoked INTEGER NOT NULL DEFAULT 0
         );
+
+        CREATE TABLE IF NOT EXISTS emergency_access (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            record_id TEXT NOT NULL,
+            patient_id TEXT NOT NULL,
+            doctor_id TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT DEFAULT NULL,
+            revoked_by TEXT DEFAULT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            severity TEXT NOT NULL,
+            category TEXT NOT NULL,
+            target_role TEXT NOT NULL,
+            target_user_id TEXT DEFAULT NULL,
+            record_id TEXT DEFAULT NULL,
+            actor_id TEXT DEFAULT NULL,
+            message TEXT NOT NULL,
+            acknowledged INTEGER NOT NULL DEFAULT 0,
+            acknowledged_by TEXT DEFAULT NULL,
+            acknowledged_at TEXT DEFAULT NULL,
+            created_at TEXT NOT NULL
+        );
         """)
 
         _migrate_users_table(con)
+        _migrate_records_table(con)
+        _migrate_permissions_table(con)
 
 
 def _next_role_id(con, role, prefix):
@@ -212,6 +281,264 @@ def has_user_with_role(role):
             (clean_role,),
         ).fetchone()
         return row is not None
+
+
+def grant_emergency_access(record_id, doctor_id, reason, duration_hours=1):
+    """Grant a strictly time-bounded break-glass emergency override for a doctor."""
+    clean_reason = (reason or "").strip()
+    if len(clean_reason) < 10:
+        return False, "Emergency justification must be at least 10 characters."
+    if isinstance(duration_hours, bool) or not isinstance(duration_hours, (int, float)) or float(duration_hours) <= 0:
+        return False, "Invalid emergency duration."
+
+    now_dt = datetime.now()
+    expires_dt = now_dt + timedelta(hours=float(duration_hours))
+
+    with _db_session(write=True) as con:
+        doc = con.execute(
+            "SELECT id, role FROM users WHERE id=?",
+            (doctor_id,),
+        ).fetchone()
+        if not doc or (doc["role"] or "").strip().lower() != "doctor":
+            return False, "Only authenticated doctors may request emergency access."
+
+        rec = con.execute(
+            "SELECT id, patient_id FROM records WHERE id=?",
+            (record_id,),
+        ).fetchone()
+        if not rec:
+            return False, "Record not found."
+
+        cur = con.execute(
+            """INSERT INTO emergency_access
+               (record_id, patient_id, doctor_id, reason, status, created_at, expires_at)
+               VALUES (?, ?, ?, ?, 'active', ?, ?)""",
+            (
+                record_id,
+                rec["patient_id"],
+                doctor_id,
+                clean_reason,
+                now_dt.isoformat(),
+                expires_dt.isoformat(),
+            ),
+        )
+        return True, cur.lastrowid
+
+
+def get_active_emergency_access(record_id, doctor_id):
+    with _db_session(write=False) as con:
+        rows = con.execute(
+            """SELECT e.*, r.filename, u.full_name AS doctor_name
+               FROM emergency_access e
+               JOIN records r ON e.record_id = r.id
+               LEFT JOIN users u ON e.doctor_id = u.id
+               WHERE e.record_id=? AND e.doctor_id=? AND e.status='active'
+               ORDER BY e.id DESC""",
+            (record_id, doctor_id),
+        ).fetchall()
+
+    now_dt = datetime.now()
+    for row in rows:
+        item = dict(row)
+        if not is_permission_expired(row, now=now_dt):
+            return item
+    return None
+
+
+def get_all_emergency_accesses(patient_id=None, doctor_id=None):
+    query = """
+        SELECT e.*, r.filename, u.full_name AS doctor_name
+        FROM emergency_access e
+        JOIN records r ON e.record_id = r.id
+        LEFT JOIN users u ON e.doctor_id = u.id
+        WHERE 1=1
+    """
+    params = []
+    if patient_id is not None:
+        query += " AND r.patient_id=?"
+        params.append(patient_id)
+    if doctor_id is not None:
+        query += " AND e.doctor_id=?"
+        params.append(doctor_id)
+    query += " ORDER BY e.id DESC"
+
+    with _db_session(write=False) as con:
+        rows = con.execute(query, params).fetchall()
+
+    now_dt = datetime.now()
+    result = []
+    for row in rows:
+        item = dict(row)
+        expired = item.get("status") == "active" and is_permission_expired(row, now=now_dt)
+        item["is_expired"] = expired
+        item["effective_status"] = "expired" if expired else item.get("status")
+        result.append(item)
+    return result
+
+
+def revoke_emergency_access(emergency_id, actor_id, actor_role):
+    clean_role = (actor_role or "").strip().lower()
+    if clean_role not in ("patient", "admin"):
+        return False
+    now_iso = datetime.now().isoformat()
+    with _db_session(write=True) as con:
+        if clean_role == "patient":
+            cur = con.execute(
+                """UPDATE emergency_access
+                   SET status='revoked', revoked_at=?, revoked_by=?
+                   WHERE id=? AND patient_id=? AND status='active'""",
+                (now_iso, actor_id, emergency_id, actor_id),
+            )
+        else:
+            cur = con.execute(
+                """UPDATE emergency_access
+                   SET status='revoked', revoked_at=?, revoked_by=?
+                   WHERE id=? AND status='active'""",
+                (now_iso, actor_id, emergency_id),
+            )
+        return cur.rowcount > 0
+
+
+def broadcast_alert(
+    severity,
+    category,
+    target_roles,
+    message,
+    target_user_id=None,
+    record_id=None,
+    actor_id=None,
+):
+    """Create persistent security/clinical alerts for specified target roles."""
+    clean_sev = (severity or "MEDIUM").strip().upper()
+    clean_cat = (category or "SYSTEM").strip().upper()
+    now_iso = datetime.now().isoformat()
+    created_ids = []
+
+    with _db_session(write=True) as con:
+        for role in target_roles:
+            clean_role = (role or "").strip().lower()
+            if not clean_role:
+                continue
+            cur = con.execute(
+                """INSERT INTO alerts
+                   (severity, category, target_role, target_user_id, record_id, actor_id, message, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    clean_sev,
+                    clean_cat,
+                    clean_role,
+                    target_user_id if clean_role == "patient" else None,
+                    record_id,
+                    actor_id,
+                    message,
+                    now_iso,
+                ),
+            )
+            created_ids.append(cur.lastrowid)
+    return created_ids
+
+
+def get_alerts_for_role(role, user_id=None, include_acknowledged=False):
+    clean_role = (role or "").strip().lower()
+    if not clean_role:
+        return []
+    query = "SELECT * FROM alerts WHERE target_role=?"
+    params = [clean_role]
+    if clean_role == "patient" and user_id is not None:
+        query += " AND (target_user_id=? OR target_user_id IS NULL)"
+        params.append(user_id)
+    if not include_acknowledged:
+        query += " AND acknowledged=0"
+    query += " ORDER BY id DESC"
+
+    with _db_session(write=False) as con:
+        rows = con.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+
+def acknowledge_alert(alert_id, user_id, role):
+    clean_role = (role or "").strip().lower()
+    now_iso = datetime.now().isoformat()
+    with _db_session(write=True) as con:
+        if clean_role == "patient":
+            cur = con.execute(
+                """UPDATE alerts
+                   SET acknowledged=1, acknowledged_by=?, acknowledged_at=?
+                   WHERE id=? AND target_role='patient' AND (target_user_id=? OR target_user_id IS NULL)""",
+                (user_id, now_iso, alert_id, user_id),
+            )
+        else:
+            cur = con.execute(
+                """UPDATE alerts
+                   SET acknowledged=1, acknowledged_by=?, acknowledged_at=?
+                   WHERE id=? AND target_role=?""",
+                (user_id, now_iso, alert_id, clean_role),
+            )
+        return cur.rowcount > 0
+
+
+def get_user_trust_telemetry(user_id):
+    """Aggregate real permission, authentication, and audit telemetry for a user."""
+    with _db_session(write=False) as con:
+        user_row = con.execute(
+            """SELECT id, role, totp_enabled, totp_enrolled,
+                      password_failed_attempts, otp_failed_attempts, zkp_public_key
+               FROM users WHERE id=?""",
+            (user_id,),
+        ).fetchone()
+        if not user_row:
+            return None
+
+        perm_rows = con.execute(
+            "SELECT status, expires_at FROM permissions WHERE doctor_id=? OR patient_id=?",
+            (user_id, user_id),
+        ).fetchall()
+        emg_count = con.execute(
+            "SELECT COUNT(*) FROM emergency_access WHERE doctor_id=? OR patient_id=?",
+            (user_id, user_id),
+        ).fetchone()[0]
+        retrieved_count = con.execute(
+            "SELECT COUNT(*) FROM audit_logs WHERE actor=? AND event IN ('RECORD_RETRIEVED', 'EMERGENCY_RECORD_RETRIEVED')",
+            (user_id,),
+        ).fetchone()[0]
+        denied_audit_count = con.execute(
+            "SELECT COUNT(*) FROM audit_logs WHERE actor=? AND event IN ('ACCESS_DENIED', 'LOGIN_FAILED', 'LOGIN_LOCKED', 'OTP_VERIFICATION_FAILED', 'WRONG_ROLE_LOGIN_ATTEMPT')",
+            (user_id,),
+        ).fetchone()[0]
+
+    now_dt = datetime.now()
+    approved = 0
+    denied = 0
+    revoked = 0
+    expired = 0
+    for row in perm_rows:
+        st_val = (row["status"] or "").strip().lower()
+        if st_val == "approved":
+            if is_permission_expired(row, now=now_dt):
+                expired += 1
+            else:
+                approved += 1
+        elif st_val == "denied":
+            denied += 1
+        elif st_val == "revoked":
+            revoked += 1
+
+    return {
+        "user_id": user_row["id"],
+        "role": user_row["role"],
+        "totp_enabled": bool(user_row["totp_enabled"]),
+        "totp_enrolled": bool(user_row["totp_enrolled"]),
+        "has_zkp": bool(user_row["zkp_public_key"]),
+        "password_failed_attempts": int(user_row["password_failed_attempts"] or 0),
+        "otp_failed_attempts": int(user_row["otp_failed_attempts"] or 0),
+        "approved_permissions": approved,
+        "denied_permissions": denied,
+        "revoked_permissions": revoked,
+        "expired_permissions": expired,
+        "emergency_accesses": int(emg_count),
+        "record_retrievals": int(retrieved_count),
+        "denied_audit_events": int(denied_audit_count),
+    }
 
 
 def create_staff_user(full_name, username, password, role):
@@ -378,7 +705,8 @@ def get_user_by_id(user_id):
             """SELECT id, full_name, username, role,
                       totp_enabled, totp_enrolled,
                       otp_failed_attempts, otp_locked_until,
-                      password_failed_attempts, password_locked_until
+                      password_failed_attempts, password_locked_until,
+                      zkp_public_key
                FROM users WHERE id=?""",
             (user_id,),
         ).fetchone()
@@ -391,10 +719,57 @@ def get_all_users_security_overview():
             """SELECT id, full_name, username, role,
                       totp_enabled, totp_enrolled,
                       otp_failed_attempts, otp_locked_until,
-                      password_failed_attempts, password_locked_until
+                      password_failed_attempts, password_locked_until,
+                      zkp_public_key
                FROM users ORDER BY role, id"""
         ).fetchall()
         return [_sanitize_user(row) for row in rows]
+
+
+def ensure_user_zkp_keys(user_id):
+    """Ensure user has a Schnorr ZKP public key & AES-GCM encrypted witness."""
+    if not user_id:
+        return None
+    with _db_session(write=True) as con:
+        row = con.execute(
+            "SELECT zkp_public_key, zkp_witness_enc FROM users WHERE id=?",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            return None
+        if row["zkp_public_key"] and row["zkp_witness_enc"]:
+            return row["zkp_public_key"]
+
+        priv_hex, pub_hex = generate_zkp_keypair()
+        enc_witness = encrypt_totp_secret(priv_hex)
+        con.execute(
+            "UPDATE users SET zkp_public_key=?, zkp_witness_enc=? WHERE id=?",
+            (pub_hex, enc_witness, user_id),
+        )
+        return pub_hex
+
+
+def verify_user_zkp_identity(user_id, context):
+    """Generate and verify a Fiat-Shamir Schnorr NIZK proof for ``user_id``."""
+    if not user_id or not context:
+        return False, "Missing user ID or ZKP context", None
+
+    ensure_user_zkp_keys(user_id)
+    with _db_session(write=False) as con:
+        row = con.execute(
+            "SELECT zkp_public_key, zkp_witness_enc FROM users WHERE id=?",
+            (user_id,),
+        ).fetchone()
+    if not row or not row["zkp_public_key"] or not row["zkp_witness_enc"]:
+        return False, "ZKP identity keys not initialized", None
+
+    try:
+        priv_hex = decrypt_totp_secret(row["zkp_witness_enc"])
+        proof = create_schnorr_proof(priv_hex, row["zkp_public_key"], context)
+        ok, reason = verify_schnorr_proof(row["zkp_public_key"], proof, context)
+        return ok, reason, proof
+    except Exception as exc:
+        return False, f"ZKP verification error: {exc}", None
 
 
 def get_user_totp_state(user_id):
@@ -579,11 +954,12 @@ def get_all_patients():
         return [dict(row) for row in rows]
 
 
-def add_record(record_id, patient_id, filename, filepath, file_hash, cid):
+def add_record(record_id, patient_id, filename, filepath, file_hash, cid, record_type="General"):
     with _db_session(write=True) as con:
         con.execute(
             """INSERT INTO records
-            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (id, patient_id, filename, filepath, file_hash, cid, created_at, record_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 record_id,
                 patient_id,
@@ -592,6 +968,7 @@ def add_record(record_id, patient_id, filename, filepath, file_hash, cid):
                 file_hash,
                 cid,
                 datetime.now().isoformat(),
+                record_type or "General",
             ),
         )
 
@@ -625,6 +1002,30 @@ def get_all_records():
         return [dict(row) for row in rows]
 
 
+def is_permission_expired(perm, now=None):
+    """Return True if a permission has an expires_at timestamp in the past (or invalid)."""
+    if not perm:
+        return True
+    expires_at = perm["expires_at"] if "expires_at" in perm.keys() else None
+    if expires_at is None or not str(expires_at).strip():
+        return False
+    try:
+        expiry = datetime.fromisoformat(str(expires_at).strip())
+    except ValueError:
+        return True
+    current = datetime.now() if now is None else now
+    return expiry <= current
+
+
+def _enrich_permission_row(row):
+    item = dict(row)
+    raw_status = (item.get("status") or "").strip().lower()
+    expired = raw_status == "approved" and is_permission_expired(item)
+    item["is_expired"] = expired
+    item["effective_status"] = "expired" if expired else raw_status
+    return item
+
+
 def request_access(record_id, patient_id, doctor_id):
     with _db_session(write=True) as con:
         record = con.execute(
@@ -636,22 +1037,27 @@ def request_access(record_id, patient_id, doctor_id):
             return False, "Record not found"
 
         owner_patient_id = record["patient_id"]
-        now = datetime.now().isoformat()
+        now_dt = datetime.now()
+        now = now_dt.isoformat()
 
         existing = con.execute(
-            """SELECT id, status FROM permissions
+            """SELECT id, status, expires_at FROM permissions
             WHERE record_id=? AND doctor_id=?""",
             (record_id, doctor_id),
         ).fetchone()
 
         if existing:
             current_status = (existing["status"] or "").strip().lower()
-            if current_status in ("denied", "revoked"):
+            expired_approved = current_status == "approved" and is_permission_expired(
+                existing, now=now_dt
+            )
+            if current_status in ("denied", "revoked") or expired_approved:
                 con.execute(
                     """UPDATE permissions
-                    SET patient_id=?, status='pending', created_at=?
+                    SET patient_id=?, status='pending', created_at=?,
+                        expires_at=NULL, duration_hours=NULL, updated_at=?
                     WHERE id=?""",
-                    (owner_patient_id, now, existing["id"]),
+                    (owner_patient_id, now, now, existing["id"]),
                 )
                 return True, "Request resubmitted"
             if current_status == "approved":
@@ -670,18 +1076,22 @@ def request_access(record_id, patient_id, doctor_id):
             return True, "Request submitted"
         except sqlite3.IntegrityError:
             row = con.execute(
-                """SELECT id, status FROM permissions
+                """SELECT id, status, expires_at FROM permissions
                 WHERE record_id=? AND doctor_id=?""",
                 (record_id, doctor_id),
             ).fetchone()
             if not row:
                 raise
-            if (row["status"] or "").strip().lower() in ("denied", "revoked"):
+            row_status = (row["status"] or "").strip().lower()
+            if row_status in ("denied", "revoked") or (
+                row_status == "approved" and is_permission_expired(row, now=now_dt)
+            ):
                 con.execute(
                     """UPDATE permissions
-                    SET patient_id=?, status='pending', created_at=?
+                    SET patient_id=?, status='pending', created_at=?,
+                        expires_at=NULL, duration_hours=NULL, updated_at=?
                     WHERE id=?""",
-                    (owner_patient_id, now, row["id"]),
+                    (owner_patient_id, now, now, row["id"]),
                 )
                 return True, "Request resubmitted"
             return False, "Request already exists"
@@ -721,7 +1131,7 @@ def get_permissions(patient_id=None, doctor_id=None, status=None):
 
     with _db_session(write=False) as con:
         rows = con.execute(query, params).fetchall()
-        return [dict(row) for row in rows]
+        return [_enrich_permission_row(row) for row in rows]
 
 
 def get_pending_requests(patient_id):
@@ -733,16 +1143,43 @@ def get_pending_requests(patient_id):
 def get_active_permissions(patient_id):
     if not patient_id:
         return []
-    return get_permissions(patient_id=patient_id, status="approved")
+    return [
+        p
+        for p in get_permissions(patient_id=patient_id, status="approved")
+        if not p["is_expired"]
+    ]
 
 
-def update_permission(permission_id, status, patient_id=None):
+def get_doctor_active_permissions(doctor_id):
+    if not doctor_id:
+        return []
+    return [
+        p
+        for p in get_permissions(doctor_id=doctor_id, status="approved")
+        if not p["is_expired"]
+    ]
+
+
+def update_permission(permission_id, status, patient_id=None, duration_hours=None):
     if not isinstance(status, str):
         return False
 
     normalized_status = status.strip().lower()
     if normalized_status not in ("approved", "denied", "revoked"):
         return False
+
+    now_dt = datetime.now()
+    now_iso = now_dt.isoformat()
+    expires_at = None
+    stored_duration = None
+
+    if normalized_status == "approved" and duration_hours is not None:
+        if isinstance(duration_hours, bool) or not isinstance(duration_hours, (int, float)):
+            return False
+        if float(duration_hours) <= 0:
+            return False
+        stored_duration = float(duration_hours)
+        expires_at = (now_dt + timedelta(hours=stored_duration)).isoformat()
 
     with _db_session(write=True) as con:
         if patient_id is not None:
@@ -758,14 +1195,25 @@ def update_permission(permission_id, status, patient_id=None):
             if not row:
                 return False
             con.execute(
-                "UPDATE permissions SET status=?, patient_id=? WHERE id=?",
-                (normalized_status, row["owner_patient_id"], permission_id),
+                """UPDATE permissions
+                   SET status=?, patient_id=?, expires_at=?, duration_hours=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    normalized_status,
+                    row["owner_patient_id"],
+                    expires_at,
+                    stored_duration,
+                    now_iso,
+                    permission_id,
+                ),
             )
             return True
 
         cursor = con.execute(
-            "UPDATE permissions SET status=? WHERE id=?",
-            (normalized_status, permission_id),
+            """UPDATE permissions
+               SET status=?, expires_at=?, duration_hours=?, updated_at=?
+               WHERE id=?""",
+            (normalized_status, expires_at, stored_duration, now_iso, permission_id),
         )
         return cursor.rowcount > 0
 
@@ -773,13 +1221,80 @@ def update_permission(permission_id, status, patient_id=None):
 def has_access(record_id, doctor_id):
     with _db_session(write=False) as con:
         row = con.execute(
-            """SELECT id FROM permissions
+            """SELECT id, status, expires_at FROM permissions
             WHERE record_id=? AND doctor_id=?
             AND status='approved'""",
             (record_id, doctor_id),
         ).fetchone()
 
-        return row is not None
+        if not row:
+            return False
+        return not is_permission_expired(row)
+
+
+def unlock_user_account(user_id):
+    if not user_id:
+        return False
+    with _db_session(write=True) as con:
+        cur = con.execute(
+            """UPDATE users
+               SET password_failed_attempts=0,
+                   password_locked_until=NULL,
+                   otp_failed_attempts=0,
+                   otp_locked_until=NULL
+               WHERE id=?""",
+            (user_id,),
+        )
+        return cur.rowcount > 0
+
+
+def get_patient_access_history(patient_id):
+    """Return audit events involving records owned by ``patient_id``."""
+    if not patient_id:
+        return []
+
+    with _db_session(write=False) as con:
+        rec_rows = con.execute(
+            "SELECT id, filename FROM records WHERE patient_id=?",
+            (patient_id,),
+        ).fetchall()
+        if not rec_rows:
+            return []
+
+        records_by_id = {row["id"]: row["filename"] for row in rec_rows}
+        audit_rows = con.execute(
+            """SELECT a.id, a.actor, a.event, a.details, a.timestamp,
+                      u.full_name AS actor_name, u.role AS actor_role
+               FROM audit_logs a
+               LEFT JOIN users u ON a.actor = u.id
+               ORDER BY a.id DESC"""
+        ).fetchall()
+
+    history = []
+    for row in audit_rows:
+        details = row["details"] or ""
+        matched_record_id = None
+        for rid in records_by_id:
+            if rid in details:
+                matched_record_id = rid
+                break
+        if matched_record_id is None:
+            continue
+
+        history.append(
+            {
+                "id": row["id"],
+                "timestamp": row["timestamp"],
+                "actor": row["actor"],
+                "actor_name": row["actor_name"] or row["actor"],
+                "actor_role": (row["actor_role"] or "system").upper(),
+                "event": row["event"],
+                "record_id": matched_record_id,
+                "filename": records_by_id[matched_record_id],
+                "details": details,
+            }
+        )
+    return history
 
 
 def add_audit(actor, event, details=""):

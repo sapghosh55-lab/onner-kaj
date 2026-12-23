@@ -1,6 +1,12 @@
+import shutil
+
 import pandas as pd
 import streamlit as st
 
+import backup_restore
+import modules.database as db_module
+from modules.agasa import agasa_optimize
+from modules.ai_predictor import predict_access_risk
 from modules.authenticator import (
     ISSUER_NAME,
     MAX_OTP_ATTEMPTS,
@@ -15,27 +21,41 @@ from modules.authenticator import (
     is_lockout_active,
     is_valid_otp_format,
 )
-from modules.audit import log_event, verify_ledger as verify_audit_ledger
+from modules.audit import (
+    get_blockchain_status,
+    log_event,
+    verify_ledger as verify_audit_ledger,
+)
 from modules.cadac import authorize_permission_action, evaluate_access
 from modules.database import (
     MAX_PASSWORD_ATTEMPTS,
+    acknowledge_alert,
     authenticate_with_status,
+    broadcast_alert,
     create_auth_session,
     create_staff_user,
     disable_user_totp,
+    ensure_user_zkp_keys,
+    get_active_emergency_access,
     get_active_permissions,
+    get_alerts_for_role,
+    get_all_emergency_accesses,
     get_all_patients,
     get_all_records,
     get_all_users_security_overview,
     get_audit_logs,
     get_auth_session,
+    get_doctor_active_permissions,
     get_ledger,
+    get_patient_access_history,
     get_patient_records,
     get_pending_requests,
     get_permissions,
     get_record,
     get_user_by_id,
     get_user_totp_state,
+    get_user_trust_telemetry,
+    grant_emergency_access,
     has_access,
     has_user_with_role,
     init_db,
@@ -45,16 +65,20 @@ from modules.database import (
     request_access,
     reset_otp_failures,
     revoke_auth_session,
+    revoke_emergency_access,
     save_user_totp_enrollment,
+    unlock_user_account,
     update_permission,
     verify_ledger,
+    verify_user_zkp_identity,
 )
 from modules.storage import (
+    get_storage_status,
     retrieve_record,
     store_record,
     verify_record,
 )
-from modules.trust_engine import calculate_trust
+from modules.trust_engine import calculate_trust, compute_hybrid_trust
 
 
 # ----------------------------------
@@ -458,6 +482,27 @@ def render_security_settings(user):
             else:
                 st.error(msg)
 
+    st.divider()
+    st.subheader("Zero-Knowledge Proof (Schnorr NIZK) Identity")
+    pub_key = ensure_user_zkp_keys(fresh_user["id"])
+    st.caption(
+        "Server-assisted Schnorr Fiat-Shamir MODP-2048 identity verification "
+        "(private witness protected with AES-256-GCM; move proof generation to a client wallet for hardware isolation)."
+    )
+    if pub_key:
+        st.code(f"Public commitment prefix: {pub_key[:48]}...", language=None)
+    if st.button("Verify ZKP Identity Proof", key=f"verify_zkp_btn_{fresh_user['id']}"):
+        zkp_ok, zkp_reason, _ = verify_user_zkp_identity(
+            fresh_user["id"],
+            context=f"settings-check:{fresh_user['id']}",
+        )
+        if zkp_ok:
+            record_event(fresh_user["id"], "ZKP_VERIFIED", "Manual ZKP identity check passed")
+            st.success(zkp_reason)
+        else:
+            record_event(fresh_user["id"], "ZKP_FAILED", zkp_reason)
+            st.error(zkp_reason)
+
 
 def render_pending_sidebar(user, stage_label):
     """Render sidebar controls for an unverified session without dashboard navigation."""
@@ -496,25 +541,176 @@ def _render_audit_logs_tab():
 
 
 def _render_ledger_tab(key_prefix="auditor"):
+    bc_status = get_blockchain_status()
+    st.info(f"Ledger backend: {bc_status['backend']}")
+
     if st.button("Verify Ledger", key=f"{key_prefix}_verify_ledger_btn", type="primary"):
         st.rerun()
 
     ledger_check = verify_audit_ledger()
+    label = "Hyperledger Fabric Ledger" if bc_status.get("fabric_reachable") else "SQLite Hash-Chain Ledger"
     if ledger_check.get("valid"):
-        st.success(f"Blockchain Ledger: VALID — {ledger_check.get('message', '')}")
+        st.success(f"{label}: VALID — {ledger_check.get('message', '')}")
     else:
-        st.error(f"Blockchain Ledger: INVALID — {ledger_check.get('message', '')}")
+        st.error(f"{label}: INVALID — {ledger_check.get('message', '')}")
 
     ledger = get_ledger()
     st.metric("Total Ledger Entries", len(ledger))
     if ledger:
         st.dataframe(
             pd.DataFrame(ledger),
-            alt="Hash-linked blockchain ledger entries",
+            alt="Audit ledger entries",
         )
 
 
-def _render_record_integrity_tab(key_prefix):
+def _host_resource_availability() -> float:
+    """Measure live Host disk availability as a bounded [0.1, 1.0] score."""
+    try:
+        usage = shutil.disk_usage(db_module.ROOT)
+        free_ratio = usage.free / max(1, usage.total)
+        return round(max(0.1, min(1.0, free_ratio * 4.0)), 3)
+    except Exception:
+        return 0.85
+
+
+def _trigger_tamper_alert(record, actor_id):
+    if not record:
+        return
+    broadcast_alert(
+        "CRITICAL",
+        "TAMPER_DETECTED",
+        ("patient", "auditor", "admin"),
+        (
+            f"Tamper detected on record {record['filename']} ({record['id']}). "
+            f"Integrity verification blocked decryption."
+        ),
+        target_user_id=record.get("patient_id"),
+        record_id=record.get("id"),
+        actor_id=actor_id,
+    )
+
+
+def _run_intelligence_pipeline(
+    user_id,
+    *,
+    purpose="treatment",
+    urgency="normal",
+    file_size_kb=10.0,
+    integrity_verified=True,
+    record_id=None,
+    emit_risk_alert=False,
+):
+    """Run Flowchart Steps 3-4: ZKP -> Hybrid Trust -> AI Risk -> AGASA Optimization."""
+    zkp_ctx = f"{purpose}:{user_id}:{record_id or 'upload'}"
+    zkp_ok, zkp_reason, _ = verify_user_zkp_identity(user_id, zkp_ctx)
+    record_event(
+        user_id,
+        "ZKP_VERIFIED" if zkp_ok else "ZKP_FAILED",
+        f"Context: {purpose} | {zkp_reason}",
+    )
+
+    telemetry = get_user_trust_telemetry(user_id) or {}
+    avail = _host_resource_availability()
+    trust_result = compute_hybrid_trust(
+        telemetry,
+        zkp_verified=zkp_ok,
+        purpose=purpose,
+        resource_availability=avail,
+        integrity_verified=integrity_verified,
+    )
+    ai_result = predict_access_risk(telemetry, trust_result["hybrid_trust_score"])
+    storage_status = get_storage_status()
+    agasa_result = agasa_optimize(
+        hybrid_trust=trust_result["hybrid_trust_score"],
+        urgency=urgency,
+        file_size_kb=file_size_kb,
+        resource_availability=avail,
+        pinata_configured=storage_status["pinata_configured"],
+        ai_risk_probability=ai_result["risk_probability"],
+    )
+
+    if emit_risk_alert and ai_result["risk_level"] == "HIGH":
+        broadcast_alert(
+            "HIGH",
+            "AI_HIGH_RISK",
+            ("auditor", "admin"),
+            (
+                f"High AI access-risk detected for user {user_id} "
+                f"(probability {ai_result['risk_probability']:.2f}, Hybrid Trust {trust_result['hybrid_trust_score']}/100)."
+            ),
+            record_id=record_id,
+            actor_id=user_id,
+        )
+
+    return {
+        "zkp_ok": zkp_ok,
+        "zkp_reason": zkp_reason,
+        "trust": trust_result,
+        "ai": ai_result,
+        "agasa": agasa_result,
+    }
+
+
+def _render_alerts_panel(current_user):
+    """Display unread automatic security/clinical alerts with acknowledgement."""
+    alerts = get_alerts_for_role(current_user["role"], user_id=current_user["id"])
+    if not alerts:
+        return
+
+    st.subheader(f"Active Alerts ({len(alerts)})")
+    for alert in alerts:
+        sev = (alert.get("severity") or "MEDIUM").upper()
+        with st.container(border=True):
+            msg = f"[{sev} | {alert['category']}] {alert['message']} ({alert['created_at']})"
+            if sev == "CRITICAL":
+                st.error(msg)
+            else:
+                st.warning(msg)
+            if st.button("Acknowledge", key=f"ack_alert_{current_user['role']}_{alert['id']}"):
+                if acknowledge_alert(alert["id"], current_user["id"], current_user["role"]):
+                    record_event(
+                        current_user["id"],
+                        "ALERT_ACKNOWLEDGED",
+                        f"Alert ID: {alert['id']} | Category: {alert['category']}",
+                    )
+                    st.rerun()
+
+
+def _render_emergency_audit_section(current_user, *, patient_only=False):
+    st.subheader("Emergency Break-Glass Access Trail")
+    entries = get_all_emergency_accesses(
+        patient_id=current_user["id"] if patient_only else None
+    )
+    if not entries:
+        st.info("No emergency break-glass access events recorded.")
+        return
+
+    for entry in entries:
+        with st.container(border=True):
+            st.write(
+                f"**Record:** {entry['filename']} (`{entry['record_id']}`) | "
+                f"**Doctor:** {entry.get('doctor_name') or entry['doctor_id']} (`{entry['doctor_id']}`)"
+            )
+            st.write(
+                f"**Status:** {entry['effective_status'].upper()} | "
+                f"**Expires:** {entry['expires_at']}"
+            )
+            st.write(f"**Clinical Reason:** {entry['reason']}")
+            if entry["effective_status"] == "active" and current_user["role"] in ("patient", "admin"):
+                if st.button(
+                    "Revoke Emergency Access",
+                    key=f"revoke_emg_{current_user['role']}_{entry['id']}",
+                ):
+                    if revoke_emergency_access(entry["id"], current_user["id"], current_user["role"]):
+                        record_event(
+                            current_user["id"],
+                            "EMERGENCY_ACCESS_REVOKED",
+                            f"Emergency ID: {entry['id']} | Record ID: {entry['record_id']}",
+                        )
+                        st.rerun()
+
+
+def _render_record_integrity_tab(key_prefix, actor_id="SYSTEM"):
     records = get_all_records()
     st.subheader("Medical Record Integrity Verification")
     if not records:
@@ -529,7 +725,13 @@ def _render_record_integrity_tab(key_prefix):
                 if verify_record(record["id"]):
                     st.success("Integrity verified")
                 else:
-                    st.error("Integrity verification failed")
+                    record_event(
+                        actor_id,
+                        "INTEGRITY_CHECK_FAILED",
+                        f"Record ID: {record['id']} | Integrity check failed",
+                    )
+                    _trigger_tamper_alert(record, actor_id)
+                    st.error("Integrity verification failed — automatic tamper alert broadcast!")
 
 
 # ----------------------------------
@@ -576,6 +778,13 @@ def _handle_role_login(expected_role, username, password):
                 "WRONG_ROLE_LOGIN_ATTEMPT",
                 f"Attempted portal: {expected_role}",
             )
+            broadcast_alert(
+                "HIGH",
+                "WRONG_ROLE_LOGIN",
+                ("auditor", "admin"),
+                f"Wrong-role login attempt for account {authenticated_user['id']} on {expected_role} portal.",
+                actor_id=authenticated_user["id"],
+            )
             st.error("Invalid credentials for the selected role.")
             return
 
@@ -618,6 +827,13 @@ def _handle_role_login(expected_role, username, password):
             actor,
             "LOGIN_LOCKED",
             f"Account password login locked ({auth_meta.get('remaining_seconds', 0)}s remaining)",
+        )
+        broadcast_alert(
+            "HIGH",
+            "PASSWORD_LOCKOUT",
+            ("auditor", "admin"),
+            f"Account {actor} temporarily locked after repeated failed password attempts.",
+            actor_id=str(actor),
         )
         st.error(
             f"Too many failed password attempts. Try again in {auth_meta.get('remaining_seconds', 0)} seconds."
@@ -668,7 +884,10 @@ def _render_patient_registration_form():
                 new_password,
             )
             if success:
-                st.success(f"Registration successful! Your Patient ID is {result}")
+                st.success(
+                    f"Registration successful! Your Patient ID is {result}. "
+                    "Switch to the Login tab to sign in."
+                )
                 record_event(
                     result,
                     "PATIENT_REGISTERED",
@@ -678,12 +897,69 @@ def _render_patient_registration_form():
                 st.error(result)
 
 
+def _render_host_initial_setup_form():
+    """Allow creating the very first Host (admin) account once when none exists."""
+    st.info(
+        "No Host account exists yet. Complete this one-time setup to register the Host administrator. "
+        "This option disappears automatically once a Host account is created."
+    )
+    with st.form("host_initial_setup_form"):
+        host_name = st.text_input("Full Name", key="host_init_name")
+        host_username = st.text_input("Create Host Username", key="host_init_username")
+        host_password = st.text_input(
+            "Create Password (minimum 8 characters)",
+            type="password",
+            key="host_init_password",
+        )
+        host_confirm = st.text_input(
+            "Confirm Password",
+            type="password",
+            key="host_init_confirm",
+        )
+        setup_btn = st.form_submit_button(
+            "Create Host Account",
+            type="primary",
+            width="stretch",
+        )
+
+    if setup_btn:
+        if has_user_with_role("admin"):
+            st.error("A Host account already exists. Please sign in on the Login tab.")
+            return
+        if not host_name.strip() or not host_username.strip():
+            st.error("Please fill all required fields.")
+        elif len(host_password) < 8:
+            st.error("Password must contain at least 8 characters.")
+        elif host_password != host_confirm:
+            st.error("Passwords do not match.")
+        else:
+            ok, result = create_staff_user(
+                host_name.strip(),
+                host_username.strip(),
+                host_password,
+                "admin",
+            )
+            if ok:
+                record_event(
+                    result,
+                    "STAFF_ACCOUNT_CREATED",
+                    "Initial Host (admin) account created via first-run setup",
+                )
+                st.success(
+                    f"Host account created (User ID: {result}). "
+                    "Sign in on the Host Login form to complete 2FA setup and create Doctor/Auditor accounts."
+                )
+                st.rerun()
+            else:
+                st.error(result)
+
+
 if auth_stage == "unauthenticated":
 
     if not has_user_with_role("admin"):
         st.info(
             "Host administrator account is not configured yet. "
-            "Run setup_host.py on the Host computer to create the Host (admin), Doctor, and Auditor accounts."
+            "Select Host below to register the first Host account, or run setup_host.py on the Host computer."
         )
 
     selected_role = st.session_state.get("selected_login_role")
@@ -754,7 +1030,36 @@ if auth_stage == "unauthenticated":
 
             with register_tab:
                 _render_patient_registration_form()
+        elif selected_role == "admin" and not has_user_with_role("admin"):
+            setup_tab, login_tab = st.tabs(["Host Setup (Register)", "Login"])
+            with setup_tab:
+                _render_host_initial_setup_form()
+            with login_tab:
+                with st.form("login_form"):
+                    username = st.text_input("Username", key="login_username")
+                    password = st.text_input(
+                        "Password",
+                        type="password",
+                        key="login_password",
+                    )
+                    login_button = st.form_submit_button(
+                        "Login as Host",
+                        width="stretch",
+                        type="primary",
+                    )
+                if login_button:
+                    _handle_role_login("admin", username, password)
         else:
+            if selected_role in ("doctor", "auditor") and not has_user_with_role(selected_role):
+                if not has_user_with_role("admin"):
+                    st.info(
+                        f"No {role_meta['label']} account exists yet. Click Back, select Host to register the Host account first, "
+                        f"and then create {role_meta['label']} accounts from the Host Dashboard."
+                    )
+                else:
+                    st.info(
+                        f"No {role_meta['label']} account exists yet. Sign in as Host to create {role_meta['label']} accounts."
+                    )
             with st.form("login_form"):
                 username = st.text_input("Username", key="login_username")
                 password = st.text_input(
@@ -876,6 +1181,13 @@ if auth_stage == "verify_otp":
                 f"Role: {user['role']} | Invalid OTP attempt ({attempts}/{MAX_OTP_ATTEMPTS})",
             )
             if locked_until:
+                broadcast_alert(
+                    "HIGH",
+                    "OTP_LOCKOUT",
+                    ("auditor", "admin"),
+                    f"Account {user['id']} locked after repeated failed 2FA OTP attempts.",
+                    actor_id=user["id"],
+                )
                 st.error(
                     f"Too many failed OTP attempts. Verification locked for {OTP_LOCKOUT_SECONDS} seconds."
                 )
@@ -964,7 +1276,26 @@ def _require_role(expected_role, current_stage, current_user):
         st.stop()
 
 
-def _apply_patient_consent_action(current_user, perm_row, action, new_status, audit_event):
+ACCESS_DURATION_OPTIONS = [1, 6, 24, 72, 168]
+
+
+def _format_duration_hours(hours):
+    if hours == 1:
+        return "1 hour"
+    if hours < 24:
+        return f"{hours} hours"
+    days = hours // 24
+    return f"{hours} hours ({days} day{'s' if days > 1 else ''})"
+
+
+def _apply_patient_consent_action(
+    current_user,
+    perm_row,
+    action,
+    new_status,
+    audit_event,
+    duration_hours=None,
+):
     record = get_record(perm_row["record_id"])
     authz = authorize_permission_action(current_user, record, action, permission=perm_row)
     if not authz.get("allowed"):
@@ -976,11 +1307,24 @@ def _apply_patient_consent_action(current_user, perm_row, action, new_status, au
         st.error(authz.get("reason", "Unauthorized action."))
         return
 
-    if update_permission(perm_row["id"], new_status, patient_id=current_user["id"]):
+    if update_permission(
+        perm_row["id"],
+        new_status,
+        patient_id=current_user["id"],
+        duration_hours=duration_hours,
+    ):
+        duration_note = (
+            f" | Duration: {int(duration_hours)}h"
+            if new_status == "approved" and duration_hours is not None
+            else ""
+        )
         record_event(
             current_user["id"],
             audit_event,
-            f"Permission ID: {perm_row['id']} | Record ID: {perm_row['record_id']} | Doctor: {perm_row['doctor_id']}",
+            (
+                f"Permission ID: {perm_row['id']} | Record ID: {perm_row['record_id']} | "
+                f"Doctor: {perm_row['doctor_id']}{duration_note}"
+            ),
         )
         st.rerun()
     else:
@@ -991,41 +1335,82 @@ def render_patient_dashboard(current_user):
     _require_role("patient", auth_stage, current_user)
 
     st.header("👤 Patient Dashboard")
+    _render_alerts_panel(current_user)
 
-    upload_page, records_page, consent_page, security_page = st.tabs(
-        ["Upload Medical Record", "My Records", "Manage Consent", "Security Settings"]
+    pending_banner_requests = get_pending_requests(current_user["id"])
+    if pending_banner_requests:
+        st.info(
+            f"You have {len(pending_banner_requests)} pending doctor access request(s) for checkup. "
+            "Open the **Manage Consent** tab below to **Accept (Approve)** or **Deny**."
+        )
+
+    upload_page, records_page, consent_page, history_page, security_page = st.tabs(
+        [
+            "Upload Medical Record",
+            "My Records",
+            "Manage Consent",
+            "Access History",
+            "Security Settings",
+        ]
     )
 
     with upload_page:
         st.subheader("Upload Medical Document")
 
+        record_type = st.selectbox(
+            "Record Type",
+            ["General", "Blood Test", "Prescription", "Diagnostic Report", "Imaging"],
+            key="patient_upload_record_type",
+        )
+        urgency = st.selectbox(
+            "Upload Urgency",
+            ["Normal", "High", "Emergency"],
+            key="patient_upload_urgency",
+        )
         uploaded_file = st.file_uploader(
             "Choose your medical file",
-            type=["pdf", "txt", "png", "jpg", "jpeg", "docx"],
+            type=["pdf", "txt", "csv", "png", "jpg", "jpeg", "docx"],
         )
 
         if uploaded_file:
+            file_size_kb = round(uploaded_file.size / 1024, 2)
             st.write("Filename:", uploaded_file.name)
+            st.write("Record type:", record_type)
             st.write("File size:", uploaded_file.size, "bytes")
 
             if st.button("Encrypt and Upload"):
                 try:
+                    intel = _run_intelligence_pipeline(
+                        current_user["id"],
+                        purpose="treatment",
+                        urgency=urgency.lower(),
+                        file_size_kb=file_size_kb,
+                        integrity_verified=True,
+                    )
                     result = store_record(
                         current_user["id"],
                         uploaded_file.name,
                         uploaded_file.getvalue(),
+                        record_type=record_type,
                     )
 
                     record_event(
                         current_user["id"],
                         "RECORD_UPLOADED",
-                        f"Record ID: {result['id']}",
+                        f"Record ID: {result['id']} | Type: {record_type}",
                     )
 
-                    st.success("Medical record encrypted and stored!")
+                    st.success(result.get("status", "Medical record encrypted and stored!"))
                     st.write("Record ID:", result["id"])
                     st.write("SHA-256:", result["hash"])
-                    st.write("Storage ID:", result["cid"])
+                    st.write("CID / Storage ID:", result["cid"])
+                    st.caption(
+                        f"Hybrid Trust: {intel['trust']['hybrid_trust_score']}/100 ({intel['trust']['trust_level']}) | "
+                        f"AGASA Strategy: {intel['agasa']['recommended_label']} (Fitness {intel['agasa']['fitness_score']}/100)"
+                    )
+                    st.info(
+                        "Your uploaded medical report is now visible in the Doctor Portal so doctors can request access for a checkup."
+                    )
                 except Exception as e:
                     st.error(f"Upload failed: {e}")
 
@@ -1035,49 +1420,122 @@ def render_patient_dashboard(current_user):
         records = get_patient_records(current_user["id"])
 
         if records:
+            display_cols = [
+                c
+                for c in ("id", "filename", "record_type", "file_hash", "cid", "created_at")
+                if c in records[0]
+            ]
             st.dataframe(
-                pd.DataFrame(records)[
-                    ["id", "filename", "file_hash", "created_at"]
-                ],
+                pd.DataFrame(records)[display_cols],
                 alt="Patient uploaded medical records",
             )
 
             selected_record = st.selectbox(
-                "Select a record to verify",
+                "Select a record",
                 records,
                 format_func=lambda r: r["filename"] + " (" + r["id"][:8] + ")",
+                key="patient_record_select",
             )
 
-            if st.button("Verify Record Integrity"):
-                if verify_record(selected_record["id"]):
-                    st.success("Record integrity verified successfully")
-                else:
-                    st.error("Integrity verification failed!")
+            col_v, col_d = st.columns(2)
+            with col_v:
+                if st.button("Verify Record Integrity", key="patient_verify_record_btn"):
+                    if verify_record(selected_record["id"]):
+                        st.success("Record integrity verified successfully")
+                    else:
+                        record_event(
+                            current_user["id"],
+                            "INTEGRITY_CHECK_FAILED",
+                            f"Record ID: {selected_record['id']}",
+                        )
+                        _trigger_tamper_alert(selected_record, current_user["id"])
+                        st.error("Integrity verification failed! Possible file tampering.")
+
+            with col_d:
+                if st.button("View & Download Own Record", key="patient_open_record_btn"):
+                    data = retrieve_record(
+                        selected_record["id"],
+                        user=current_user,
+                        required_role="patient",
+                    )
+                    if data is None:
+                        record_event(
+                            current_user["id"],
+                            "INTEGRITY_CHECK_FAILED",
+                            f"Record ID: {selected_record['id']} | Patient download blocked",
+                        )
+                        _trigger_tamper_alert(selected_record, current_user["id"])
+                        st.error("Unable to decrypt record or integrity check failed.")
+                    else:
+                        record_event(
+                            current_user["id"],
+                            "RECORD_RETRIEVED",
+                            f"Record ID: {selected_record['id']} | File: {selected_record['filename']}",
+                        )
+                        st.success("Record decrypted and integrity verified.")
+                        if selected_record["filename"].lower().endswith((".txt", ".csv")):
+                            st.text_area(
+                                "Decrypted record preview",
+                                value=data.decode("utf-8", errors="replace"),
+                                height=180,
+                                disabled=True,
+                            )
+                        st.download_button(
+                            "Download My Medical Record",
+                            data=data,
+                            file_name=selected_record["filename"],
+                            mime="application/octet-stream",
+                            key=f"patient_dl_{selected_record['id']}",
+                        )
         else:
             st.info("You have not uploaded any records yet.")
 
     with consent_page:
-        st.subheader("Pending Access Requests")
+        col_c_hdr, col_c_ref = st.columns([3, 1])
+        with col_c_hdr:
+            st.subheader("Pending Doctor Access Requests")
+        with col_c_ref:
+            if st.button("Refresh Requests", key="patient_refresh_consent_btn", width="stretch"):
+                st.rerun()
+
+        patient_record_types = {
+            r["id"]: (r.get("record_type") or "General")
+            for r in get_patient_records(current_user["id"])
+        }
         pending_requests = get_pending_requests(current_user["id"])
 
         if pending_requests:
             for req in pending_requests:
                 doctor_label = req.get("doctor_name") or req["doctor_id"]
+                rec_type = patient_record_types.get(req["record_id"], "General")
                 with st.container(border=True):
-                    st.write(f"**Record:** {req['filename']} (`{req['record_id']}`)")
+                    st.write(f"**Record:** {req['filename']} ({rec_type}) (`{req['record_id']}`)")
                     st.write(f"**Doctor:** {doctor_label} (`{req['doctor_id']}`)")
                     st.write(f"**Requested At:** {req['created_at']}")
+
+                    duration_hours = st.selectbox(
+                        "Access duration if approved",
+                        ACCESS_DURATION_OPTIONS,
+                        index=ACCESS_DURATION_OPTIONS.index(24),
+                        format_func=_format_duration_hours,
+                        key=f"duration_{req['id']}",
+                    )
 
                     col1, col2 = st.columns(2)
                     with col1:
                         if st.button(
-                            "Approve",
+                            "Accept (Approve)",
                             key=f"approve_{req['id']}",
                             type="primary",
                             width="stretch",
                         ):
                             _apply_patient_consent_action(
-                                current_user, req, "approve", "approved", "CONSENT_APPROVED"
+                                current_user,
+                                req,
+                                "approve",
+                                "approved",
+                                "CONSENT_APPROVED",
+                                duration_hours=duration_hours,
                             )
 
                     with col2:
@@ -1087,25 +1545,31 @@ def render_patient_dashboard(current_user):
                             width="stretch",
                         ):
                             _apply_patient_consent_action(
-                                current_user, req, "deny", "denied", "CONSENT_DENIED"
+                                current_user,
+                                req,
+                                "deny",
+                                "denied",
+                                "CONSENT_DENIED",
                             )
         else:
-            st.info("No pending access requests.")
+            st.info("No pending doctor access requests.")
 
         st.divider()
-        st.subheader("Approved / Active Access")
+        st.subheader("Approved / Active Doctor Access")
         active_permissions = get_active_permissions(current_user["id"])
 
         if active_permissions:
             for perm in active_permissions:
                 doctor_label = perm.get("doctor_name") or perm["doctor_id"]
+                rec_type = patient_record_types.get(perm["record_id"], "General")
+                expiry_text = perm.get("expires_at") or "No expiration set"
                 with st.container(border=True):
-                    st.write(f"**Record:** {perm['filename']} (`{perm['record_id']}`)")
+                    st.write(f"**Record:** {perm['filename']} ({rec_type}) (`{perm['record_id']}`)")
                     st.write(f"**Doctor:** {doctor_label} (`{perm['doctor_id']}`)")
-                    st.write(f"**Granted At:** {perm['created_at']}")
+                    st.write(f"**Expires At:** {expiry_text}")
 
                     if st.button(
-                        "Revoke",
+                        "Revoke Doctor Access",
                         key=f"revoke_{perm['id']}",
                         width="content",
                     ):
@@ -1114,6 +1578,53 @@ def render_patient_dashboard(current_user):
                         )
         else:
             st.info("No active approved access grants.")
+
+        past_permissions = [
+            p
+            for p in get_permissions(patient_id=current_user["id"])
+            if p.get("effective_status") in ("denied", "revoked", "expired")
+        ]
+        if past_permissions:
+            with st.expander("Denied, Revoked & Expired Doctor Requests"):
+                past_rows = [
+                    {
+                        "Doctor": f"{p.get('doctor_name') or p['doctor_id']} ({p['doctor_id']})",
+                        "Record": p["filename"],
+                        "Status": p["effective_status"].upper(),
+                        "Requested At": p["created_at"],
+                        "Expires At": p.get("expires_at") or "-",
+                    }
+                    for p in past_permissions
+                ]
+                st.dataframe(
+                    pd.DataFrame(past_rows),
+                    alt="Previously denied, revoked, or expired doctor access requests",
+                )
+
+        st.divider()
+        _render_emergency_audit_section(current_user, patient_only=True)
+
+    with history_page:
+        st.subheader("Who Accessed My Records")
+        history = get_patient_access_history(current_user["id"])
+        if history:
+            rows = [
+                {
+                    "Time": item["timestamp"],
+                    "User": f"{item['actor_name']} ({item['actor']})",
+                    "Role": item["actor_role"],
+                    "Event": item["event"],
+                    "Record": f"{item['filename']} ({item['record_id'][:8]})",
+                    "Details": item["details"],
+                }
+                for item in history
+            ]
+            st.dataframe(
+                pd.DataFrame(rows),
+                alt="History of who accessed or requested the patient's medical records",
+            )
+        else:
+            st.info("No access or consent events recorded for your records yet.")
 
     with security_page:
         render_security_settings(current_user)
@@ -1124,16 +1635,23 @@ def render_doctor_dashboard(current_user):
 
     st.header("🩺 Doctor Dashboard")
 
-    request_page, access_page, security_page = st.tabs(
-        ["Request Patient Records", "Access & Retrieve Records", "Security Settings"]
+    request_page, access_page, emergency_page, security_page = st.tabs(
+        ["Request Patient Records", "Approved Records", "Emergency Access", "Security Settings"]
     )
 
     records = get_all_records()
+    patient_name_by_id = {p["id"]: p["full_name"] for p in get_all_patients()}
     permissions = get_permissions(doctor_id=current_user["id"])
     perm_by_record = {p["record_id"]: p for p in permissions}
+    active_permissions = get_doctor_active_permissions(current_user["id"])
 
     with request_page:
-        st.subheader("Available Patient Records")
+        col_d_hdr, col_d_ref = st.columns([3, 1])
+        with col_d_hdr:
+            st.subheader("Available Patient Medical Reports")
+        with col_d_ref:
+            if st.button("Refresh Patient Records", key="doctor_refresh_records_btn", width="stretch"):
+                st.rerun()
 
         feedback = st.session_state.pop("doctor_request_feedback", None)
         if feedback:
@@ -1146,33 +1664,51 @@ def render_doctor_dashboard(current_user):
         if records:
             status_rows = [
                 {
-                    "Record ID": r["id"],
-                    "Patient ID": r["patient_id"],
+                    "Patient": f"{patient_name_by_id.get(r['patient_id'], 'Patient')} ({r['patient_id']})",
                     "Filename": r["filename"],
+                    "Record Type": r.get("record_type") or "General",
+                    "Uploaded At": r.get("created_at") or "-",
                     "Access Status": (
-                        perm_by_record[r["id"]]["status"].upper()
+                        perm_by_record[r["id"]]["effective_status"].upper()
                         if r["id"] in perm_by_record
                         else "NOT REQUESTED"
                     ),
+                    "Expires At": (
+                        perm_by_record[r["id"]].get("expires_at") or "-"
+                        if r["id"] in perm_by_record
+                        else "-"
+                    ),
+                    "Record ID": r["id"],
                 }
                 for r in records
             ]
             st.dataframe(
                 pd.DataFrame(status_rows),
-                alt="Patient records and current doctor access status",
+                alt="Patient medical reports and current doctor access status",
             )
 
             selected = st.selectbox(
-                "Choose a medical record",
+                "Choose a patient report to request checkup access",
                 records,
                 format_func=lambda r: (
-                    f"{r['filename']} | Patient: {r['patient_id']} | "
-                    f"Status: {perm_by_record[r['id']]['status'].upper() if r['id'] in perm_by_record else 'NOT REQUESTED'}"
+                    f"{r['filename']} ({r.get('record_type') or 'General'}) | "
+                    f"Patient: {patient_name_by_id.get(r['patient_id'], 'Patient')} ({r['patient_id']}) | "
+                    f"Status: {perm_by_record[r['id']]['effective_status'].upper() if r['id'] in perm_by_record else 'NOT REQUESTED'}"
                 ),
                 key="doctor_request_record_select",
             )
 
-            if st.button("Request Patient Consent", key="doctor_request_btn"):
+            checkup_note = st.text_input(
+                "Checkup / access reason",
+                value="Medical checkup & report review",
+                key="doctor_request_reason",
+            )
+
+            if st.button(
+                "Send Access Request for Checkup",
+                key="doctor_request_btn",
+                type="primary",
+            ):
                 success, message = request_access(
                     selected["id"],
                     selected["patient_id"],
@@ -1180,34 +1716,62 @@ def render_doctor_dashboard(current_user):
                 )
 
                 if success:
+                    reason_text = checkup_note.strip() or "Medical checkup"
                     record_event(
                         current_user["id"],
                         "ACCESS_REQUESTED",
-                        f"Record ID: {selected['id']} | Patient: {selected['patient_id']} | {message}",
+                        (
+                            f"Record ID: {selected['id']} | Patient: {selected['patient_id']} | "
+                            f"Reason: {reason_text} | {message}"
+                        ),
                     )
                     st.session_state.doctor_request_feedback = ("success", message)
                     st.rerun()
                 else:
                     st.warning(message)
+
+            if permissions:
+                st.divider()
+                st.subheader("My Sent Access Requests")
+                sent_rows = [
+                    {
+                        "Patient": f"{patient_name_by_id.get(p['owner_patient_id'], 'Patient')} ({p['owner_patient_id']})",
+                        "Report": p["filename"],
+                        "Status": p["effective_status"].upper(),
+                        "Requested At": p["created_at"],
+                        "Expires At": p.get("expires_at") or "-",
+                    }
+                    for p in permissions
+                ]
+                st.dataframe(
+                    pd.DataFrame(sent_rows),
+                    alt="Doctor access requests and patient approval or revocation status",
+                )
         else:
-            st.info("No patient records are available.")
+            st.info("No patient medical reports are available yet. Ask a patient to register and upload a report, then click Refresh.")
 
     with access_page:
-        st.subheader("Authorize & Retrieve Medical Records")
+        col_a_hdr, col_a_ref = st.columns([3, 1])
+        with col_a_hdr:
+            st.subheader("Approved & Non-Expired Medical Records")
+        with col_a_ref:
+            if st.button("Refresh Approved Records", key="doctor_refresh_approved_btn", width="stretch"):
+                st.rerun()
+        st.caption("Only records with active, non-expired patient approval can be viewed or decrypted.")
 
-        if records:
-            selected_record_ref = st.selectbox(
-                "Choose a record to authorize and retrieve",
-                records,
-                format_func=lambda r: (
-                    f"{r['filename']} | Patient: {r['patient_id']} | "
-                    f"Status: {perm_by_record[r['id']]['status'].upper() if r['id'] in perm_by_record else 'NOT REQUESTED'}"
+        if active_permissions:
+            selected_perm = st.selectbox(
+                "Choose an approved record",
+                active_permissions,
+                format_func=lambda p: (
+                    f"{p['filename']} | Patient: {patient_name_by_id.get(p['owner_patient_id'], 'Patient')} "
+                    f"({p['owner_patient_id']}) | Expires: {p.get('expires_at') or 'No expiry'}"
                 ),
                 key="doctor_retrieve_record_select",
             )
 
             if st.button("Authorize and Retrieve Record", key="doctor_retrieve_btn"):
-                record = get_record(selected_record_ref["id"])
+                record = get_record(selected_perm["record_id"])
                 if not record:
                     st.error("Record not found.")
                 else:
@@ -1216,14 +1780,29 @@ def render_doctor_dashboard(current_user):
                         (p for p in latest_permissions if p["record_id"] == record["id"]),
                         None,
                     )
-                    perm_status = permission["status"] if permission else "not_requested"
+                    perm_status = (
+                        permission["effective_status"] if permission else "not_requested"
+                    )
 
-                    # Enforce backend DB approval state before CADAC evaluation.
+                    # Enforce backend DB approval & expiration state before CADAC evaluation.
                     if permission is not None and not has_access(record["id"], current_user["id"]):
                         permission = {
                             **permission,
-                            "status": "revoked" if permission["status"] == "approved" else permission["status"],
+                            "status": (
+                                "revoked"
+                                if permission["status"] == "approved" and not permission["is_expired"]
+                                else permission["status"]
+                            ),
                         }
+
+                    intel = _run_intelligence_pipeline(
+                        current_user["id"],
+                        purpose="treatment",
+                        urgency="normal",
+                        integrity_verified=verify_record(record["id"]),
+                        record_id=record["id"],
+                        emit_risk_alert=True,
+                    )
 
                     decision = evaluate_access(
                         current_user,
@@ -1233,21 +1812,28 @@ def render_doctor_dashboard(current_user):
                         required_role="doctor",
                     )
 
+                    st.write("ZKP Identity:", intel["zkp_reason"])
                     st.write("CADAC Decision:", decision["reason"])
 
-                    trust = calculate_trust(
-                        verified=True,
-                        successful_accesses=1 if decision["allowed"] else 0,
-                        denied_attempts=0 if decision["allowed"] else 1,
-                        suspicious_activity=0,
+                    t1, t2, t3 = st.columns(3)
+                    t1.metric(
+                        "Hybrid Trust Score",
+                        f"{intel['trust']['hybrid_trust_score']}/100 ({intel['trust']['trust_level']})",
+                    )
+                    t2.metric(
+                        "AI Risk Prediction",
+                        f"{intel['ai']['risk_level']} ({intel['ai']['risk_probability']:.2f})",
+                    )
+                    t3.metric(
+                        "AGASA Fitness",
+                        f"{intel['agasa']['fitness_score']}/100",
+                    )
+                    st.caption(
+                        f"Direct Trust: {intel['trust']['direct_trust']} | Indirect Trust: {intel['trust']['indirect_trust']} | "
+                        f"{intel['ai']['model_note']}"
                     )
 
-                    st.metric(
-                        "Supplementary Trust Score",
-                        f"{trust['trust_score']}/100",
-                    )
-
-                    if decision["allowed"]:
+                    if decision["allowed"] and intel["zkp_ok"]:
                         data = retrieve_record(
                             record["id"],
                             user=current_user,
@@ -1260,12 +1846,12 @@ def render_doctor_dashboard(current_user):
                             record_event(
                                 current_user["id"],
                                 "RECORD_RETRIEVED",
-                                f"Record ID: {record['id']}",
+                                f"Record ID: {record['id']} | Patient ID: {record['patient_id']} | File: {record['filename']}",
                             )
 
                             st.success("Access granted!")
 
-                            if record["filename"].lower().endswith(".txt"):
+                            if record["filename"].lower().endswith((".txt", ".csv")):
                                 try:
                                     st.text_area(
                                         "Decrypted record preview",
@@ -1283,14 +1869,127 @@ def render_doctor_dashboard(current_user):
                                 mime="application/octet-stream",
                             )
                         else:
+                            record_event(
+                                current_user["id"],
+                                "INTEGRITY_CHECK_FAILED",
+                                f"Record ID: {record['id']} | Doctor retrieval blocked",
+                            )
+                            _trigger_tamper_alert(record, current_user["id"])
                             st.error("Record retrieval or integrity verification failed.")
                     else:
+                        reason_text = decision["reason"] if not decision["allowed"] else intel["zkp_reason"]
                         record_event(
                             current_user["id"],
                             "ACCESS_DENIED",
-                            f"Record ID: {record['id']} | Status: {perm_status} | {decision['reason']}",
+                            f"Record ID: {record['id']} | Status: {perm_status} | {reason_text}",
                         )
-                        st.error(f"Access denied: {decision['reason']}")
+                        st.error(f"Access denied: {reason_text}")
+        else:
+            st.info("No active approved (non-expired) medical records are available.")
+
+    with emergency_page:
+        st.subheader("Emergency Break-Glass Access")
+        st.warning(
+            "Break-glass access bypasses prior patient consent for 1 hour only, is permanently logged, "
+            "and triggers an immediate CRITICAL alert to the Patient, Auditor, and Host."
+        )
+
+        if records:
+            emg_target = st.selectbox(
+                "Select patient record for emergency access",
+                records,
+                format_func=lambda r: f"{r['filename']} | Patient: {r['patient_id']} ({r['id'][:8]})",
+                key="doctor_emg_record_select",
+            )
+            emg_reason = st.text_area(
+                "Mandatory clinical emergency justification (minimum 10 characters)",
+                key="doctor_emg_reason",
+            )
+            if st.button("Activate Emergency Access & Retrieve", key="doctor_emg_btn", type="primary"):
+                ok_emg, emg_res = grant_emergency_access(
+                    emg_target["id"],
+                    current_user["id"],
+                    emg_reason,
+                    duration_hours=1,
+                )
+                if not ok_emg:
+                    st.error(emg_res)
+                else:
+                    record = get_record(emg_target["id"])
+                    emg_perm = get_active_emergency_access(record["id"], current_user["id"])
+                    emg_perm_payload = {
+                        **(emg_perm or {}),
+                        "emergency_access": True,
+                    }
+                    intel = _run_intelligence_pipeline(
+                        current_user["id"],
+                        purpose="emergency",
+                        urgency="emergency",
+                        integrity_verified=verify_record(record["id"]),
+                        record_id=record["id"],
+                        emit_risk_alert=True,
+                    )
+                    decision = evaluate_access(
+                        current_user,
+                        record,
+                        emg_perm_payload,
+                        {"purpose": "emergency"},
+                        required_role="doctor",
+                    )
+
+                    record_event(
+                        current_user["id"],
+                        "EMERGENCY_ACCESS_GRANTED",
+                        f"Emergency ID: {emg_res} | Record ID: {record['id']} | Patient: {record['patient_id']}",
+                    )
+                    broadcast_alert(
+                        "CRITICAL",
+                        "EMERGENCY_ACCESS",
+                        ("patient", "auditor", "admin"),
+                        (
+                            f"Doctor {current_user['id']} activated emergency break-glass access on "
+                            f"{record['filename']} ({record['id']})."
+                        ),
+                        target_user_id=record["patient_id"],
+                        record_id=record["id"],
+                        actor_id=current_user["id"],
+                    )
+
+                    if decision["allowed"] and intel["zkp_ok"]:
+                        data = retrieve_record(
+                            record["id"],
+                            user=current_user,
+                            permission=emg_perm_payload,
+                            context={"purpose": "emergency"},
+                            required_role="doctor",
+                        )
+                        if data is not None:
+                            record_event(
+                                current_user["id"],
+                                "EMERGENCY_RECORD_RETRIEVED",
+                                f"Emergency ID: {emg_res} | Record ID: {record['id']} | Patient ID: {record['patient_id']}",
+                            )
+                            st.success("Emergency access granted (1-hour expiry). Alert broadcast.")
+                            if record["filename"].lower().endswith((".txt", ".csv")):
+                                st.text_area(
+                                    "Emergency decrypted record preview",
+                                    value=data.decode("utf-8", errors="replace"),
+                                    height=180,
+                                    disabled=True,
+                                    key=f"emg_preview_{record['id']}",
+                                )
+                            st.download_button(
+                                "Download Emergency Record",
+                                data=data,
+                                file_name=record["filename"],
+                                mime="application/octet-stream",
+                                key=f"emg_dl_{record['id']}",
+                            )
+                        else:
+                            _trigger_tamper_alert(record, current_user["id"])
+                            st.error("Emergency retrieval failed integrity verification.")
+                    else:
+                        st.error(f"Emergency authorization blocked: {decision['reason']}")
         else:
             st.info("No medical records are available.")
 
@@ -1302,9 +2001,18 @@ def render_auditor_dashboard(current_user):
     _require_role("auditor", auth_stage, current_user)
 
     st.header("🔍 Auditor Dashboard")
+    st.caption("Read-only audit logs, ledger verification, and file integrity checks (no medical file contents).")
+    _render_alerts_panel(current_user)
 
-    audit_tab, ledger_tab, records_tab, security_tab = st.tabs(
-        ["Audit Logs", "Blockchain Ledger", "Record Integrity", "Security Settings"]
+    bc_status = get_blockchain_status()
+    ledger_tab_label = (
+        "Hyperledger Fabric Ledger"
+        if bc_status.get("fabric_reachable")
+        else "Audit Ledger (Hash Chain)"
+    )
+
+    audit_tab, ledger_tab, records_tab, emergency_tab, security_tab = st.tabs(
+        ["Audit Logs", ledger_tab_label, "Record Integrity", "Emergency Audit", "Security Settings"]
     )
 
     with audit_tab:
@@ -1314,7 +2022,10 @@ def render_auditor_dashboard(current_user):
         _render_ledger_tab("auditor")
 
     with records_tab:
-        _render_record_integrity_tab("auditor")
+        _render_record_integrity_tab("auditor", actor_id=current_user["id"])
+
+    with emergency_tab:
+        _render_emergency_audit_section(current_user, patient_only=False)
 
     with security_tab:
         render_security_settings(current_user)
@@ -1324,31 +2035,71 @@ def render_admin_dashboard(current_user):
     _require_role("admin", auth_stage, current_user)
 
     st.header("🖥️ Host Dashboard")
-    st.caption("Manage Doctor and Auditor accounts, monitor system status, audit logs, and ledger integrity.")
+    st.caption(
+        "Manage Doctor and Auditor accounts, view system status, logs, and backups "
+        "(medical file contents are never exposed through Host controls)."
+    )
+    _render_alerts_panel(current_user)
 
-    overview_tab, audit_tab, ledger_tab, records_tab, security_tab = st.tabs(
+    bc_status = get_blockchain_status()
+    storage_status = get_storage_status()
+    ledger_tab_label = (
+        "Hyperledger Fabric Ledger"
+        if bc_status.get("fabric_reachable")
+        else "Audit Ledger (Hash Chain)"
+    )
+
+    overview_tab, backups_tab, audit_tab, ledger_tab, emergency_tab, security_tab = st.tabs(
         [
-            "Accounts & Status",
+            "Accounts & System Status",
+            "Backups",
             "Audit Logs",
-            "Blockchain Ledger",
-            "Record Integrity",
+            ledger_tab_label,
+            "Emergency Audit",
             "Security Settings",
         ]
     )
 
     with overview_tab:
-        st.subheader("Host status & user 2FA overview")
+        st.subheader("System Status")
         with st.expander("Remote access & host guide"):
             _render_host_guide()
 
         users_overview = get_all_users_security_overview()
         patients = get_all_patients()
         all_records = get_all_records()
+        verified_count = sum(1 for r in all_records if verify_record(r["id"]))
+        tampered_count = len(all_records) - verified_count
+        ledger_status = verify_audit_ledger()
 
-        m1, m2, m3 = st.columns(3)
+        con = db_module.connect()
+        try:
+            journal_mode = str(con.execute("PRAGMA journal_mode").fetchone()[0]).upper()
+        finally:
+            con.close()
+        db_size_kb = (
+            round(db_module.DB_PATH.stat().st_size / 1024, 1)
+            if db_module.DB_PATH.exists()
+            else 0.0
+        )
+
+        m1, m2, m3, m4 = st.columns(4)
         m1.metric("Total users", len(users_overview))
         m2.metric("Registered patients", len(patients))
         m3.metric("Stored records", len(all_records))
+        m4.metric("Integrity verified", f"{verified_count}/{len(all_records)}")
+
+        s1, s2, s3 = st.columns(3)
+        s1.metric("SQLite mode", journal_mode)
+        s2.metric("Database size", f"{db_size_kb} KB")
+        s3.metric("Ledger status", ledger_status.get("status", "UNKNOWN"))
+
+        b1, b2 = st.columns(2)
+        b1.info(f"Storage backend: {storage_status['backend']}")
+        b2.info(f"Ledger backend: {bc_status['backend']}")
+
+        if tampered_count > 0:
+            st.error(f"Integrity alert: {tampered_count} record(s) failed verification.")
 
         st.divider()
         st.subheader("Create Doctor or Auditor Account")
@@ -1409,24 +2160,96 @@ def render_admin_dashboard(current_user):
                     st.error(res_create)
 
         st.divider()
-        st.subheader("Registered Accounts & 2FA Status")
+        st.subheader("Registered Accounts & Security Status")
         if users_overview:
-            rows = [
-                {
-                    "User ID": u["id"],
-                    "Full Name": u["full_name"],
-                    "Username": u["username"],
-                    "Role": _role_label(u["role"]).upper(),
-                    "2FA Policy": "Mandatory" if is_2fa_mandatory(u["role"]) else "Optional",
-                    "2FA Enabled": "Yes" if u["totp_enabled"] else "No",
-                    "2FA Enrolled": "Yes" if u["totp_enrolled"] else "No",
-                }
-                for u in users_overview
-            ]
+            rows = []
+            locked_accounts = []
+            for u in users_overview:
+                pwd_locked, _ = is_lockout_active(u.get("password_locked_until"))
+                otp_locked, _ = is_lockout_active(u.get("otp_locked_until"))
+                is_locked = pwd_locked or otp_locked
+                if is_locked:
+                    locked_accounts.append(u)
+                rows.append(
+                    {
+                        "User ID": u["id"],
+                        "Full Name": u["full_name"],
+                        "Username": u["username"],
+                        "Role": _role_label(u["role"]).upper(),
+                        "2FA Policy": "Mandatory" if is_2fa_mandatory(u["role"]) else "Optional",
+                        "2FA Enrolled": "Yes" if u["totp_enrolled"] else "No",
+                        "Lockout": "LOCKED" if is_locked else "Active",
+                    }
+                )
             st.dataframe(
                 pd.DataFrame(rows),
-                alt="User accounts and two-factor authentication status",
+                alt="User accounts, two-factor authentication, and lockout status",
             )
+
+            if locked_accounts:
+                target_user = st.selectbox(
+                    "Unlock locked account",
+                    locked_accounts,
+                    format_func=lambda u: f"{u['username']} ({u['id']} - {_role_label(u['role'])})",
+                    key="host_unlock_user_select",
+                )
+                if st.button("Unlock Selected Account", key="host_unlock_btn"):
+                    _require_role("admin", auth_stage, current_user)
+                    if unlock_user_account(target_user["id"]):
+                        record_event(
+                            current_user["id"],
+                            "ACCOUNT_UNLOCKED",
+                            f"Unlocked account {target_user['id']}",
+                        )
+                        st.success(f"Unlocked account {target_user['id']}.")
+                        st.rerun()
+
+    with backups_tab:
+        st.subheader("Host Backups")
+        st.caption(
+            "Backups snapshot database/ehr.db, database/encryption.key, and encrypted uploads with SHA-256 checksums. "
+            "Restore is performed on the Host terminal using backup_restore.py restore while the server is stopped."
+        )
+
+        if st.button("Create Backup Now", key="host_create_backup_btn", type="primary"):
+            _require_role("admin", auth_stage, current_user)
+            try:
+                backup_path = backup_restore.create_backup(db_module.ROOT / "backups")
+                record_event(
+                    current_user["id"],
+                    "BACKUP_CREATED",
+                    f"Backup created: {backup_path.name}",
+                )
+                st.success(f"Backup created: `{backup_path.name}`")
+            except Exception as exc:
+                st.error(f"Backup failed: {exc}")
+
+        backups_root = db_module.ROOT / "backups"
+        if backups_root.is_dir():
+            backup_dirs = sorted(
+                (p for p in backups_root.iterdir() if p.is_dir() and p.name.startswith("ehr_backup_")),
+                reverse=True,
+            )
+        else:
+            backup_dirs = []
+
+        if backup_dirs:
+            backup_rows = []
+            for bdir in backup_dirs:
+                ok_bak, msg_bak = backup_restore.verify_backup(bdir)
+                backup_rows.append(
+                    {
+                        "Backup Folder": bdir.name,
+                        "Verification": "VALID" if ok_bak else "INVALID",
+                        "Details": msg_bak,
+                    }
+                )
+            st.dataframe(
+                pd.DataFrame(backup_rows),
+                alt="Verified Host backup snapshots",
+            )
+        else:
+            st.info("No backups created yet.")
 
     with audit_tab:
         _render_audit_logs_tab()
@@ -1434,8 +2257,8 @@ def render_admin_dashboard(current_user):
     with ledger_tab:
         _render_ledger_tab("admin")
 
-    with records_tab:
-        _render_record_integrity_tab("admin")
+    with emergency_tab:
+        _render_emergency_audit_section(current_user, patient_only=False)
 
     with security_tab:
         render_security_settings(current_user)

@@ -2,7 +2,7 @@
 
 A Streamlit electronic health records prototype using SQLite (WAL mode), AES-256-GCM file encryption, SHA-256 integrity checks, patient consent management, TOTP two-factor authentication, and a hash-linked SQLite audit ledger.
 
-> **Important status note:** File storage currently uses local AES-256-GCM encrypted files with `LOCAL-...` identifiers, and the audit ledger is a SHA-256 hash chain inside SQLite (not yet a distributed IPFS node or Hyperledger Fabric network).
+> **Important status note:** By default, file storage uses local AES-256-GCM encrypted files (`LOCAL-...` IDs) and the audit ledger is a SHA-256 hash chain inside SQLite. When configured in `.env`, encrypted files are pinned to **Pinata IPFS** (returning real IPFS CIDs) and audit transactions are mirrored to a **Hyperledger Fabric Gateway** (`FABRIC_GATEWAY_URL`). The Host Status and Audit Ledger panels display which backend is actually active.
 
 ---
 
@@ -72,3 +72,17 @@ All data lives in `database/ehr.db`, `database/encryption.key`, and `uploads/`. 
      .\.venv\Scripts\python.exe backup_restore.py restore .\backups\ehr_backup_YYYYMMDD_HHMMSS_ffffff
      ```
   3. Start the Host server again with `.\start_host.ps1`.
+
+---
+
+## Optional: Pinata IPFS and Hyperledger Fabric (.env on Host Only)
+
+Copy `.env.example` to `.env` on the Host machine (never commit `.env` to Git):
+
+- **Pinata / IPFS (`PINATA_JWT`):**
+  - When `PINATA_JWT` is set in `.env`, `modules/storage.py` pins **only AES-256-GCM encrypted bytes** (never plaintext) to Pinata IPFS and stores the real IPFS CID (`Qm...` / `bafy...`).
+  - When `PINATA_JWT` is blank, it uses local encrypted storage (`LOCAL-...`) and reports `"Local Encrypted Storage (Pinata not configured)"`.
+- **Hyperledger Fabric Gateway (`FABRIC_GATEWAY_URL`):**
+  - When `FABRIC_GATEWAY_URL` is set to a running Fabric Gateway REST bridge (`POST /transactions`, `GET /health`), `modules/audit.py` mirrors audit/consent transactions to the Fabric network in addition to the local SQLite hash chain.
+  - Running a local Hyperledger Fabric network requires Docker Desktop + Docker Compose (recommended 8–16 GB RAM, ~15 GB disk) to run Peer, Orderer, CA, and CouchDB containers.
+

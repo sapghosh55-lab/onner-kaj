@@ -135,6 +135,35 @@ class Phase2RoleSelectionTests(unittest.TestCase):
         self.assertFalse(at_doc.exception)
         self.assertTrue(any("Mandatory Two-Factor Authentication Setup" in h.value for h in at_doc.header))
 
+    def test_one_time_host_registration_available_only_before_first_host(self):
+        # Use a clean DB with zero admin accounts
+        fresh_dir = Path(tempfile.mkdtemp(prefix="ehr_fresh_host_"))
+        orig_db, orig_key, orig_up, orig_root = db.DB_PATH, sec.KEY_PATH, storage.UPLOAD_DIR, db.ROOT
+        try:
+            db.ROOT = fresh_dir
+            db.DB_PATH = fresh_dir / "database" / "ehr.db"
+            sec.KEY_PATH = fresh_dir / "database" / "encryption.key"
+            storage.UPLOAD_DIR = fresh_dir / "uploads"
+            db.init_db()
+
+            at = AppTest.from_file(self.app_path, default_timeout=10).run()
+            at.button(key="select_role_admin").click().run()
+            self.assertFalse(at.exception)
+
+            at.text_input(key="host_init_name").set_value("First Host")
+            at.text_input(key="host_init_username").set_value("first_host")
+            at.text_input(key="host_init_password").set_value("HostInit!2026")
+            at.text_input(key="host_init_confirm").set_value("HostInit!2026")
+            at.form_submit_button[0].click().run()
+            self.assertFalse(at.exception)
+            self.assertTrue(db.has_user_with_role("admin"))
+
+            # Once created, one-time Host Setup inputs must disappear (only Login remains)
+            self.assertEqual(len(at.get("text_input")), 2)
+        finally:
+            db.ROOT, db.DB_PATH, sec.KEY_PATH, storage.UPLOAD_DIR = orig_root, orig_db, orig_key, orig_up
+            shutil.rmtree(fresh_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

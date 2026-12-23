@@ -20,7 +20,7 @@ def _is_valid_id(value) -> bool:
     return True
 
 
-def _validate_permission_status(permission) -> tuple[bool, str]:
+def _validate_permission_status(permission, *, purpose="treatment") -> tuple[bool, str]:
     if not isinstance(permission, dict):
         return False, "No permission record found; access denied"
 
@@ -29,16 +29,31 @@ def _validate_permission_status(permission) -> tuple[bool, str]:
         return False, "Missing or invalid permission status; access denied"
 
     status = raw_status.strip().lower()
-    if status in DENIED_STATUS_REASONS:
-        return False, DENIED_STATUS_REASONS[status]
+    is_emergency_grant = (
+        purpose == "emergency"
+        and permission.get("emergency_access") is True
+        and status == "active"
+    )
+    if not is_emergency_grant:
+        if status in DENIED_STATUS_REASONS:
+            return False, DENIED_STATUS_REASONS[status]
 
-    if status != "approved":
-        return False, f"Permission status '{status}' does not grant access"
+        if status != "approved":
+            return False, f"Permission status '{status}' does not grant access"
 
-    return True, "Permission status is approved"
+    expires_at = permission.get("expires_at")
+    if expires_at is not None and str(expires_at).strip():
+        try:
+            expiry = datetime.fromisoformat(str(expires_at).strip())
+        except ValueError:
+            return False, "Invalid permission expiration timestamp; access denied"
+        if expiry <= datetime.now():
+            return False, "Access permission has expired"
+
+    return True, "Emergency access granted" if is_emergency_grant else "Permission status is approved"
 
 
-def check_access(role, requester_id, patient_id, approved=False, status=None):
+def check_access(role, requester_id, patient_id, approved=False, status=None, expires_at=None):
     """Return (allowed, reason) for a request to view medical record contents."""
     if not _is_valid_id(requester_id) or not _is_valid_id(patient_id):
         return False, "Invalid role or identity"
@@ -53,8 +68,10 @@ def check_access(role, requester_id, patient_id, approved=False, status=None):
         return False, "Patients may only access their own records"
 
     if normalized_role == "doctor":
-        if status is not None:
-            status_ok, status_reason = _validate_permission_status({"status": status})
+        if status is not None or expires_at is not None:
+            status_ok, status_reason = _validate_permission_status(
+                {"status": status or ("approved" if approved else ""), "expires_at": expires_at}
+            )
             if not status_ok:
                 return False, status_reason
         if approved is True:
@@ -159,7 +176,10 @@ def evaluate_access(user, record, permission=None, context=None, required_role=N
                         patient_id,
                     )
                 else:
-                    status_ok, status_reason = _validate_permission_status(permission)
+                    purpose = context.get("purpose", "treatment")
+                    status_ok, status_reason = _validate_permission_status(
+                        permission, purpose=purpose
+                    )
                     if not status_ok:
                         allowed, reason = False, status_reason
                     elif permission.get("doctor_id") != user.get("id"):
@@ -174,6 +194,8 @@ def evaluate_access(user, record, permission=None, context=None, required_role=N
                         )
                     elif permission.get("patient_id") != patient_id:
                         allowed, reason = False, "Patient identity mismatch"
+                    elif purpose == "emergency" and permission.get("emergency_access") is True:
+                        allowed, reason = True, "Emergency break-glass access authorized"
                     else:
                         allowed, reason = check_access(
                             role,
@@ -181,6 +203,7 @@ def evaluate_access(user, record, permission=None, context=None, required_role=N
                             patient_id,
                             approved=True,
                             status=permission.get("status"),
+                            expires_at=permission.get("expires_at"),
                         )
 
     return {

@@ -185,3 +185,95 @@ def assess_doctor(doctor, history=None):
         denied_attempts=history.get("denied", 0),
         suspicious_activity=history.get("suspicious", 0),
     )
+
+
+def compute_hybrid_trust(
+    telemetry,
+    *,
+    zkp_verified=False,
+    purpose="treatment",
+    resource_availability=1.0,
+    integrity_verified=True,
+):
+    """Compute Flowchart Step 4 Hybrid Trust from Direct, Indirect, Context, and Resource inputs."""
+    telemetry = telemetry or {}
+    reasons = []
+
+    # 1. Direct Trust (authentication strength + ZKP - recent failures)
+    direct = 0.40  # Password verified in active session
+    if telemetry.get("totp_enabled") and telemetry.get("totp_enrolled"):
+        direct += 0.35
+        reasons.append("Direct trust: TOTP 2FA active (+0.35)")
+    else:
+        reasons.append("Direct trust: TOTP 2FA optional/inactive (+0.00)")
+
+    if zkp_verified:
+        direct += 0.25
+        reasons.append("Direct trust: Schnorr ZKP identity verified (+0.25)")
+
+    failed_auth = int(telemetry.get("password_failed_attempts", 0)) + int(
+        telemetry.get("otp_failed_attempts", 0)
+    )
+    if failed_auth > 0:
+        penalty = min(0.45, failed_auth * 0.10)
+        direct = max(0.0, direct - penalty)
+        reasons.append(f"Direct trust penalty: {failed_auth} recent auth failure(s) (-{penalty:.2f})")
+    direct = max(0.0, min(1.0, direct))
+
+    # 2. Feedback Matrix / Indirect Trust (peer/patient approvals vs denials/revocations/emergencies)
+    approved = int(telemetry.get("approved_permissions", 0))
+    denied = int(telemetry.get("denied_permissions", 0))
+    revoked = int(telemetry.get("revoked_permissions", 0))
+    emergencies = int(telemetry.get("emergency_accesses", 0))
+    denied_audit = int(telemetry.get("denied_audit_events", 0))
+
+    total_feedback = approved + denied + revoked
+    if total_feedback > 0:
+        indirect = (approved + 0.5) / (total_feedback + 1.0)
+    else:
+        indirect = 0.70  # Neutral baseline for new nodes with no adverse feedback
+
+    if revoked > 0 or denied_audit > 0:
+        indirect = max(0.0, indirect - min(0.35, revoked * 0.08 + denied_audit * 0.04))
+    if emergencies > 1:
+        indirect = max(0.0, indirect - min(0.25, (emergencies - 1) * 0.08))
+    if not integrity_verified:
+        indirect = max(0.0, indirect - 0.40)
+        reasons.append("Indirect trust penalty: File integrity check failed")
+    indirect = max(0.0, min(1.0, indirect))
+
+    # 3. Context Recognition & Weight Matrix
+    clean_purpose = (purpose or "treatment").strip().lower()
+    purpose_weights = {"treatment": 1.0, "diagnosis": 0.95, "emergency": 0.75}
+    context_score = purpose_weights.get(clean_purpose, 0.50)
+    if clean_purpose == "emergency":
+        reasons.append("Context weight: Emergency break-glass reduces contextual confidence (0.75)")
+
+    # 4. Node Resource Availability
+    avail = max(0.0, min(1.0, float(resource_availability)))
+
+    # Weighted Hybrid Trust Score (0-100)
+    hybrid_ratio = (
+        0.40 * direct
+        + 0.35 * indirect
+        + 0.15 * context_score
+        + 0.10 * avail
+    )
+    hybrid_score = round(max(0.0, min(100.0, hybrid_ratio * 100.0)), 2)
+
+    if hybrid_score >= 80:
+        level = "HIGH"
+    elif hybrid_score >= 55:
+        level = "MEDIUM"
+    else:
+        level = "LOW"
+
+    return {
+        "direct_trust": round(direct, 3),
+        "indirect_trust": round(indirect, 3),
+        "context_score": round(context_score, 3),
+        "resource_availability": round(avail, 3),
+        "hybrid_trust_score": hybrid_score,
+        "trust_level": level,
+        "reasons": reasons,
+    }
