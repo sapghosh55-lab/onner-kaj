@@ -6,6 +6,7 @@ not a decentralized blockchain.
 
 import hashlib
 import json
+import threading
 
 from modules.database import (
     add_audit,
@@ -26,6 +27,7 @@ EVENT_UNAUTHORIZED_ACCESS_ATTEMPT = "unauthorized_access_attempt"
 
 GENESIS_HASH = "GENESIS"
 LEDGER_STORAGE_TYPE = "hash-linked SQLite ledger"
+_AUDIT_LOCK = threading.RLock()
 
 
 def _row_to_dict(row):
@@ -74,25 +76,27 @@ def log_event(actor, event, details="", metadata=None):
     normalized_details = (
         details if isinstance(details, str) else _canonical_json(details)
     )
-    previous_entry_hash = _get_latest_entry_hash()
 
-    core_payload = {
-        "actor": normalized_actor,
-        "event": normalized_event,
-        "details": normalized_details,
-        "previous_entry_hash": previous_entry_hash,
-    }
-    if metadata:
-        core_payload["metadata"] = metadata
+    with _AUDIT_LOCK:
+        previous_entry_hash = _get_latest_entry_hash()
 
-    payload_hash = _sha256_json(core_payload)
-    ledger_payload = {
-        **core_payload,
-        "payload_hash": payload_hash,
-    }
+        core_payload = {
+            "actor": normalized_actor,
+            "event": normalized_event,
+            "details": normalized_details,
+            "previous_entry_hash": previous_entry_hash,
+        }
+        if metadata:
+            core_payload["metadata"] = metadata
 
-    add_audit(normalized_actor, normalized_event, normalized_details)
-    add_ledger_entry(normalized_event, _canonical_json(ledger_payload))
+        payload_hash = _sha256_json(core_payload)
+        ledger_payload = {
+            **core_payload,
+            "payload_hash": payload_hash,
+        }
+
+        add_audit(normalized_actor, normalized_event, normalized_details)
+        add_ledger_entry(normalized_event, _canonical_json(ledger_payload))
 
     return {
         "actor": normalized_actor,

@@ -442,6 +442,16 @@ def render_pending_sidebar(user, stage_label):
         logout()
 
 
+def _render_host_guide():
+    st.markdown(
+        "- **Host computer:** Runs this app, the SQLite database, the encryption key, and encrypted medical files. "
+        "**The Host must stay powered on and online** while other users connect.\n"
+        "- **Patient, Doctor, and Auditor computers:** Need only a web browser connected to the Host's private "
+        "**Tailscale** network (`http://<host-tailscale-ip>:8501`).\n"
+        "- **Network safety:** Do not open router ports or expose this app to the public internet. Keep `database/` and `encryption.key` only on the Host."
+    )
+
+
 def _render_audit_logs_tab():
     logs = get_audit_logs()
     st.metric("Total Audit Events", len(logs))
@@ -519,6 +529,9 @@ if auth_stage == "unauthenticated":
             "Host administrator account is not configured yet. "
             "Run setup_host.py on the Host computer to create the Host (admin), Doctor, and Auditor accounts."
         )
+
+    with st.expander("Remote access & host guide"):
+        _render_host_guide()
 
     login_tab, register_tab = st.tabs(
         ["Login", "Patient Registration"]
@@ -1228,7 +1241,9 @@ def render_admin_dashboard(current_user):
     )
 
     with overview_tab:
-        st.subheader("User accounts & 2FA enrollment status")
+        st.subheader("Host status & user 2FA overview")
+        with st.expander("Remote access & host guide"):
+            _render_host_guide()
         users_overview = get_all_users_security_overview()
         patients = get_all_patients()
         all_records = get_all_records()

@@ -17,6 +17,7 @@ database/*.db
 database/*.db-wal
 database/*.db-shm
 uploads/
+backups/
 Blockchain-EHR/database/encryption.key
 Blockchain-EHR/database/*.db
 Blockchain-EHR/uploads/
