@@ -86,3 +86,22 @@ Copy `.env.example` to `.env` on the Host machine (never commit `.env` to Git):
   - When `FABRIC_GATEWAY_URL` is set to a running Fabric Gateway REST bridge (`POST /transactions`, `GET /health`), `modules/audit.py` mirrors audit/consent transactions to the Fabric network in addition to the local SQLite hash chain.
   - Running a local Hyperledger Fabric network requires Docker Desktop + Docker Compose (recommended 8–16 GB RAM, ~15 GB disk) to run Peer, Orderer, CA, and CouchDB containers.
 
+---
+
+## Tamper Detection & Live Dashboards
+
+- **Ledger Cross-Check:** At upload, both the plaintext file SHA-256 and encrypted-file SHA-256 (plus owner/filename/CID metadata) are committed into the hash-linked ledger. Every view, download, and scheduled check compares the encrypted file, database metadata, and ledger commitment.
+- **Deduplicated Alerts & Host Limit:** A failed check blocks viewing/download and raises one alert per unique unacknowledged problem for the affected Patient, any Doctor with active access, the Auditor, and the Host. Because SQLite and its local hash chain both reside on the Host, full OS compromise of the Host could modify both—Hyperledger Fabric reduces that single-host trust assumption.
+
+---
+
+## Flowchart Security & External Alerts (`.env` on Host Only)
+
+- **Zero-Knowledge Proof Identity (`modules/zkp.py`):** Uses Schnorr Fiat-Shamir MODP-2048 proofs (`server-assisted` with AES-256-GCM encrypted witnesses).
+- **Emergency Break-Glass Access:** Grants strictly time-bounded 1-hour access with mandatory justification (>= 10 characters), permanent audit trail, patient revocation, and immediate CRITICAL alerts.
+- **Hybrid Trust, AI Risk & AGASA (`modules/trust_engine.py`, `modules/ai_predictor.py`, `modules/agasa.py`):** Combines real DB telemetry into Direct/Indirect/Hybrid trust scores, runs a calibrated synthetic logistic baseline risk predictor (explicitly labeled in the UI), and recommends storage routing via AGASA fitness scoring.
+- **External Alert Broadcasting (`modules/notifications.py`):**
+  - Leave `SMTP_*` and `TWILIO_*` blank in `.env` for **in-app alerts only** (honestly reported in Host Status & Security Settings).
+  - Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` for outside-app email alerts, and/or `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` for SMS alerts.
+  - Each user can set an optional alert email and phone number in **Security Settings**. External alerts never contain medical file contents, passwords, or keys.
+

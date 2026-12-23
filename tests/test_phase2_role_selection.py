@@ -57,17 +57,21 @@ class Phase2RoleSelectionTests(unittest.TestCase):
         ):
             at.button(key=key)  # raises KeyError if missing
 
-        # Only Patient has registration form; Doctor/Host/Auditor do not
-        at.button(key="select_role_patient").click().run()
-        self.assertFalse(at.exception)
-        at.text_input(key="reg_name")
-        at.button(key="back_to_role_select").click().run()
-        self.assertIsNone(at.session_state["selected_login_role"])
-
-        for key in ("select_role_doctor", "select_role_admin", "select_role_auditor"):
+        # All four roles expose Login + Registration tabs plus a Back button
+        for key in (
+            "select_role_patient",
+            "select_role_doctor",
+            "select_role_admin",
+            "select_role_auditor",
+        ):
             at.button(key=key).click().run()
             self.assertFalse(at.exception)
-            self.assertEqual(len(at.get("text_input")), 2)  # Only username + password
+            at.text_input(key="login_username")
+            at.text_input(key="login_password")
+            at.text_input(key="reg_name")
+            at.text_input(key="reg_username")
+            at.text_input(key="reg_password")
+            at.text_input(key="reg_confirm_password")
             at.button(key="back_to_role_select").click().run()
             self.assertIsNone(at.session_state["selected_login_role"])
 
@@ -135,34 +139,36 @@ class Phase2RoleSelectionTests(unittest.TestCase):
         self.assertFalse(at_doc.exception)
         self.assertTrue(any("Mandatory Two-Factor Authentication Setup" in h.value for h in at_doc.header))
 
-    def test_one_time_host_registration_available_only_before_first_host(self):
-        # Use a clean DB with zero admin accounts
-        fresh_dir = Path(tempfile.mkdtemp(prefix="ehr_fresh_host_"))
-        orig_db, orig_key, orig_up, orig_root = db.DB_PATH, sec.KEY_PATH, storage.UPLOAD_DIR, db.ROOT
-        try:
-            db.ROOT = fresh_dir
-            db.DB_PATH = fresh_dir / "database" / "ehr.db"
-            sec.KEY_PATH = fresh_dir / "database" / "encryption.key"
-            storage.UPLOAD_DIR = fresh_dir / "uploads"
-            db.init_db()
+    def test_self_registration_available_for_all_four_roles_and_enforces_2fa_for_staff(self):
+        test_cases = [
+            ("patient", "Self Patient", "self_pat", "SelfPat!2026", False),
+            ("doctor", "Self Doctor", "self_doc", "SelfDoc!2026", True),
+            ("admin", "Self Host", "self_host", "SelfHost!2026", True),
+            ("auditor", "Self Auditor", "self_aud", "SelfAud!2026", True),
+        ]
 
+        for role_key, full_name, uname, pwd, mandatory_2fa in test_cases:
             at = AppTest.from_file(self.app_path, default_timeout=10).run()
-            at.button(key="select_role_admin").click().run()
+            at.button(key=f"select_role_{role_key}").click().run()
+            at.text_input(key="reg_name").set_value(full_name)
+            at.text_input(key="reg_username").set_value(uname)
+            at.text_input(key="reg_password").set_value(pwd)
+            at.text_input(key="reg_confirm_password").set_value(pwd)
+            at.form_submit_button[1].click().run()
             self.assertFalse(at.exception)
+            self.assertTrue(any("Registration successful" in s.value for s in at.success))
 
-            at.text_input(key="host_init_name").set_value("First Host")
-            at.text_input(key="host_init_username").set_value("first_host")
-            at.text_input(key="host_init_password").set_value("HostInit!2026")
-            at.text_input(key="host_init_confirm").set_value("HostInit!2026")
+            # Log in via the same role's Login tab
+            at.text_input(key="login_username").set_value(uname)
+            at.text_input(key="login_password").set_value(pwd)
             at.form_submit_button[0].click().run()
             self.assertFalse(at.exception)
-            self.assertTrue(db.has_user_with_role("admin"))
-
-            # Once created, one-time Host Setup inputs must disappear (only Login remains)
-            self.assertEqual(len(at.get("text_input")), 2)
-        finally:
-            db.ROOT, db.DB_PATH, sec.KEY_PATH, storage.UPLOAD_DIR = orig_root, orig_db, orig_key, orig_up
-            shutil.rmtree(fresh_dir, ignore_errors=True)
+            if mandatory_2fa:
+                self.assertTrue(
+                    any("Mandatory Two-Factor Authentication Setup" in h.value for h in at.header)
+                )
+            else:
+                self.assertTrue(at.session_state["authenticated"])
 
 
 if __name__ == "__main__":

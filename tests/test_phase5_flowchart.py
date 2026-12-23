@@ -1,10 +1,12 @@
 """Phase 5 tests: ZKP verification, emergency break-glass, hybrid trust, AI risk, AGASA, alerts."""
 
+import os
 import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pyotp
 from streamlit.testing.v1 import AppTest
@@ -18,6 +20,7 @@ import modules.ai_predictor as ai_predictor
 import modules.audit as audit
 import modules.cadac as cadac
 import modules.database as db
+import modules.notifications as notifications
 import modules.security as sec
 import modules.storage as storage
 import modules.trust_engine as trust_engine
@@ -196,6 +199,86 @@ class Phase5FlowchartTests(unittest.TestCase):
 
         # Verify ledger integrity holds across all Phase 5 events
         self.assertTrue(audit.verify_ledger()["valid"])
+
+    def test_external_email_and_sms_alert_broadcasting_and_user_contacts(self):
+        # Honest unconfigured status by default
+        with patch.dict(os.environ, {}, clear=False):
+            for k in (
+                "SMTP_HOST",
+                "SMTP_USER",
+                "SMTP_FROM",
+                "TWILIO_ACCOUNT_SID",
+                "TWILIO_AUTH_TOKEN",
+                "TWILIO_FROM_NUMBER",
+            ):
+                os.environ.pop(k, None)
+            st_off = notifications.get_external_alert_status()
+            self.assertFalse(st_off["any_configured"])
+            self.assertIn("not configured", st_off["backend"].lower())
+
+        # Patient & Host save notification contacts
+        ok_p, _ = db.update_user_notification_contacts(
+            "P001", email="patient@example.com", phone="+15550001111"
+        )
+        ok_h, _ = db.update_user_notification_contacts(
+            "A001", email="host@example.com", phone=None
+        )
+        self.assertTrue(ok_p)
+        self.assertTrue(ok_h)
+
+        # Mock SMTP server + Twilio POST and trigger a CRITICAL alert
+        sent_emails = []
+        mock_smtp_instance = MagicMock()
+        mock_smtp_instance.__enter__.return_value = mock_smtp_instance
+        mock_smtp_instance.send_message.side_effect = lambda msg: sent_emails.append(msg)
+
+        mock_twilio_resp = MagicMock()
+        mock_twilio_resp.status_code = 201
+        sent_sms = []
+
+        def fake_post(url, auth=None, data=None, timeout=None):
+            sent_sms.append({"url": url, "to": data["To"], "body": data["Body"]})
+            return mock_twilio_resp
+
+        with patch.dict(
+            os.environ,
+            {
+                "SMTP_HOST": "smtp.example.com",
+                "SMTP_PORT": "587",
+                "SMTP_USER": "alerts@example.com",
+                "SMTP_PASSWORD": "app-password-not-logged",
+                "SMTP_FROM": "alerts@example.com",
+                "TWILIO_ACCOUNT_SID": "AC123",
+                "TWILIO_AUTH_TOKEN": "tok123",
+                "TWILIO_FROM_NUMBER": "+15559990000",
+            },
+        ), patch("modules.notifications.smtplib.SMTP", return_value=mock_smtp_instance), patch(
+            "modules.notifications.requests.post", side_effect=fake_post
+        ):
+            st_on = notifications.get_external_alert_status()
+            self.assertTrue(st_on["email_configured"])
+            self.assertTrue(st_on["sms_configured"])
+
+            db.broadcast_alert(
+                "CRITICAL",
+                "TAMPER_DETECTED",
+                ("patient", "auditor", "admin"),
+                "Tamper detected on cardiac.csv (rec-123)",
+                target_user_id="P001",
+                record_id="rec-123",
+                actor_id="HOST_MONITOR",
+            )
+
+        self.assertEqual({m["To"] for m in sent_emails}, {"patient@example.com", "host@example.com"})
+        for msg in sent_emails:
+            self.assertIn("TAMPER_DETECTED", msg["Subject"])
+            self.assertNotIn("hr,bp", msg.get_content())
+            self.assertNotIn("app-password-not-logged", msg.get_content())
+
+        self.assertEqual(len(sent_sms), 1)
+        self.assertEqual(sent_sms[0]["to"], "+15550001111")
+        self.assertIn("TAMPER_DETECTED", sent_sms[0]["body"])
+        self.assertNotIn("hr,bp", sent_sms[0]["body"])
 
 
 if __name__ == "__main__":

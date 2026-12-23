@@ -280,8 +280,11 @@ class Phase3PermissionsTests(unittest.TestCase):
         self.assertFalse(at_d.exception)
         self.assertTrue(any("Glucose: 98 mg/dL - normal" in ta.value for ta in at_d.text_area))
 
-        # 5. Patient revokes the doctor; Doctor immediately loses approved access
+        # 5. Patient initiates revoke (confirmation prompt required) and confirms revocation
         at_p.button(key=f"revoke_{perm['id']}").click().run()
+        self.assertFalse(at_p.exception)
+        self.assertEqual(len(db.get_active_permissions(new_pat["id"])), 1)
+        at_p.button(key=f"confirm_revoke_{perm['id']}").click().run()
         self.assertFalse(at_p.exception)
         self.assertEqual(db.get_active_permissions(new_pat["id"]), [])
         self.assertEqual(db.get_doctor_active_permissions("D001"), [])

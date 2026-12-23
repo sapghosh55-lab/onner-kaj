@@ -195,22 +195,78 @@ def log_event(actor, event, details="", metadata=None):
     return result
 
 
-def log_record_uploaded(actor, record_id, filename="", file_hash="", details=""):
-    """Log a medical record upload event."""
+def log_record_uploaded(
+    actor,
+    record_id,
+    filename="",
+    file_hash="",
+    encrypted_file_hash="",
+    cid="",
+    record_type="General",
+    patient_id="",
+    details="",
+    event_name=None,
+):
+    """Log a medical record upload event with plaintext & encrypted hashes in ledger metadata."""
+    owner_id = str(patient_id or actor)
     metadata = {
         "record_id": str(record_id),
+        "patient_id": owner_id,
         "filename": str(filename),
+        "record_type": str(record_type or "General"),
         "file_hash": str(file_hash),
+        "encrypted_file_hash": str(encrypted_file_hash),
+        "cid": str(cid),
     }
     return log_event(
         actor,
-        EVENT_RECORD_UPLOADED,
+        event_name or "RECORD_UPLOADED",
         _format_details(
             details,
-            {"Record ID": record_id, "Filename": filename, "SHA-256": file_hash},
+            {
+                "Record ID": record_id,
+                "Type": record_type or "General",
+                "Filename": filename,
+                "SHA-256": file_hash,
+                "Enc-SHA-256": encrypted_file_hash,
+            },
         ),
         metadata=metadata,
     )
+
+
+def get_record_ledger_commitments() -> dict:
+    """Return authoritative upload commitments from the hash-linked ledger keyed by record_id."""
+    commitments = {}
+    entries = sorted(
+        get_ledger(),
+        key=lambda entry: entry.get("id") if isinstance(entry.get("id"), int) else -1,
+    )
+    for entry in entries:
+        event_name = (entry.get("event") or "").strip().lower()
+        if event_name != "record_uploaded":
+            continue
+        raw_data = entry.get("data")
+        if not isinstance(raw_data, str):
+            continue
+        try:
+            parsed = json.loads(raw_data)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        meta = parsed.get("metadata")
+        if not isinstance(meta, dict):
+            continue
+        rid = meta.get("record_id")
+        if rid and rid not in commitments:
+            commitments[rid] = {
+                **meta,
+                "ledger_entry_id": entry.get("id"),
+                "ledger_timestamp": entry.get("timestamp"),
+                "ledger_entry_hash": entry.get("entry_hash"),
+            }
+    return commitments
 
 
 def log_access_request(actor, record_id, patient_id="", details=""):
@@ -407,14 +463,28 @@ def verify_ledger():
         entry_id = entry.get("id")
         entry_issues = []
 
-        if idx > 0:
-            prev_entry_hash = entries[idx - 1].get("entry_hash")
-            if (
-                "previous_hash" in entry
-                and "entry_hash" in entries[idx - 1]
-                and entry.get("previous_hash") != prev_entry_hash
-            ):
-                entry_issues.append("previous_hash does not match prior entry_hash")
+        expected_row_prev = (
+            GENESIS_HASH
+            if idx == 0
+            else (entries[idx - 1].get("entry_hash") or GENESIS_HASH)
+        )
+        if "previous_hash" in entry and entry.get("previous_hash") != expected_row_prev:
+            entry_issues.append("previous_hash does not match prior entry_hash")
+
+        if all(k in entry for k in ("event", "data", "timestamp", "previous_hash", "entry_hash")):
+            expected_entry_hash = hashlib.sha256(
+                json.dumps(
+                    [
+                        entry["event"],
+                        entry["data"],
+                        entry["timestamp"],
+                        entry["previous_hash"],
+                    ],
+                    sort_keys=True,
+                ).encode()
+            ).hexdigest()
+            if entry.get("entry_hash") != expected_entry_hash:
+                entry_issues.append("entry_hash mismatch")
 
         raw_data = entry.get("data")
         if isinstance(raw_data, str):

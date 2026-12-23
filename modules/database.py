@@ -107,6 +107,8 @@ def _migrate_users_table(con):
         ("password_locked_until", "TEXT DEFAULT NULL"),
         ("zkp_public_key", "TEXT DEFAULT NULL"),
         ("zkp_witness_enc", "TEXT DEFAULT NULL"),
+        ("notification_email", "TEXT DEFAULT NULL"),
+        ("notification_phone", "TEXT DEFAULT NULL"),
     ]
     for col_name, col_def in migrations:
         if col_name not in existing_cols:
@@ -114,13 +116,31 @@ def _migrate_users_table(con):
 
 
 def _migrate_records_table(con):
-    """Safely add record_type metadata column to existing records table."""
+    """Safely add metadata columns to existing records table."""
     existing_cols = {
         row["name"]
         for row in con.execute("PRAGMA table_info(records)").fetchall()
     }
-    if "record_type" not in existing_cols:
-        con.execute("ALTER TABLE records ADD COLUMN record_type TEXT DEFAULT 'General'")
+    migrations = [
+        ("record_type", "TEXT DEFAULT 'General'"),
+        ("encrypted_hash", "TEXT DEFAULT NULL"),
+    ]
+    for col_name, col_def in migrations:
+        if col_name not in existing_cols:
+            con.execute(f"ALTER TABLE records ADD COLUMN {col_name} {col_def}")
+
+
+def _migrate_alerts_table(con):
+    """Safely add deduplication key column to existing alerts table."""
+    existing_cols = {
+        row["name"]
+        for row in con.execute("PRAGMA table_info(alerts)").fetchall()
+    }
+    if "dedup_key" not in existing_cols:
+        con.execute("ALTER TABLE alerts ADD COLUMN dedup_key TEXT DEFAULT NULL")
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts (dedup_key, acknowledged)"
+    )
 
 
 def _migrate_permissions_table(con):
@@ -156,6 +176,8 @@ def _sanitize_user(row):
         "password_failed_attempts": int(row["password_failed_attempts"] or 0) if "password_failed_attempts" in keys else 0,
         "password_locked_until": row["password_locked_until"] if "password_locked_until" in keys else None,
         "has_zkp": bool(row["zkp_public_key"]) if "zkp_public_key" in keys else False,
+        "notification_email": row["notification_email"] if "notification_email" in keys else None,
+        "notification_phone": row["notification_phone"] if "notification_phone" in keys else None,
     }
 
 
@@ -249,13 +271,21 @@ def init_db():
             acknowledged INTEGER NOT NULL DEFAULT 0,
             acknowledged_by TEXT DEFAULT NULL,
             acknowledged_at TEXT DEFAULT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            dedup_key TEXT DEFAULT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS system_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         );
         """)
 
         _migrate_users_table(con)
         _migrate_records_table(con)
         _migrate_permissions_table(con)
+        _migrate_alerts_table(con)
 
 
 def _next_role_id(con, role, prefix):
@@ -399,6 +429,114 @@ def revoke_emergency_access(emergency_id, actor_id, actor_role):
         return cur.rowcount > 0
 
 
+def set_system_state(key, value):
+    """Persist a lightweight system key-value state entry in SQLite."""
+    now_iso = datetime.now().isoformat()
+    with _db_session(write=True) as con:
+        con.execute(
+            """INSERT INTO system_state (key, value, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+            (str(key), str(value), now_iso),
+        )
+
+
+def get_system_state(key, default=None):
+    with _db_session(write=False) as con:
+        row = con.execute(
+            "SELECT value FROM system_state WHERE key=?",
+            (str(key),),
+        ).fetchone()
+        return row["value"] if row else default
+
+
+def get_all_users_map():
+    """Return non-sensitive user metadata indexed by user ID."""
+    with _db_session(write=False) as con:
+        rows = con.execute(
+            "SELECT id, full_name, username, role FROM users"
+        ).fetchall()
+        return {row["id"]: dict(row) for row in rows}
+
+
+def get_doctors_with_record_access(record_id):
+    """Return distinct doctor IDs that currently hold active consent or emergency access."""
+    now_dt = datetime.now()
+    doctor_ids = set()
+    with _db_session(write=False) as con:
+        perm_rows = con.execute(
+            "SELECT doctor_id, status, expires_at FROM permissions WHERE record_id=? AND LOWER(status)='approved'",
+            (record_id,),
+        ).fetchall()
+        for row in perm_rows:
+            if not is_permission_expired(row, now=now_dt):
+                doctor_ids.add(row["doctor_id"])
+
+        emg_rows = con.execute(
+            "SELECT doctor_id, status, expires_at FROM emergency_access WHERE record_id=? AND LOWER(status)='active'",
+            (record_id,),
+        ).fetchall()
+        for row in emg_rows:
+            exp = row["expires_at"]
+            try:
+                if exp and now_dt <= datetime.fromisoformat(str(exp)):
+                    doctor_ids.add(row["doctor_id"])
+            except ValueError:
+                pass
+    return sorted(doctor_ids)
+
+
+def update_user_notification_contacts(user_id, email=None, phone=None):
+    """Store optional email/phone contacts for outside-app security/emergency alerts."""
+    clean_email = (email or "").strip() or None
+    clean_phone = (phone or "").strip() or None
+
+    if clean_email and ("@" not in clean_email or "." not in clean_email.split("@")[-1]):
+        return False, "Please enter a valid email address or leave blank."
+    if clean_phone and len("".join(ch for ch in clean_phone if ch.isdigit())) < 7:
+        return False, "Please enter a valid phone number (with country code) or leave blank."
+
+    with _db_session(write=True) as con:
+        cur = con.execute(
+            "UPDATE users SET notification_email=?, notification_phone=? WHERE id=?",
+            (clean_email, clean_phone, user_id),
+        )
+        if cur.rowcount == 0:
+            return False, "User account not found."
+        return True, "External notification preferences updated."
+
+
+def _resolve_alert_contact_targets(con, target_roles, target_user_id=None, target_doctor_ids=None):
+    emails = []
+    phones = []
+    for role in target_roles:
+        clean_role = (role or "").strip().lower()
+        if not clean_role:
+            continue
+        if clean_role == "doctor" and target_doctor_ids:
+            placeholders = ",".join("?" for _ in target_doctor_ids)
+            rows = con.execute(
+                f"SELECT notification_email, notification_phone FROM users WHERE LOWER(role)='doctor' AND id IN ({placeholders})",
+                list(target_doctor_ids),
+            ).fetchall()
+        elif clean_role in ("patient", "doctor") and target_user_id:
+            rows = con.execute(
+                "SELECT notification_email, notification_phone FROM users WHERE LOWER(role)=? AND id=?",
+                (clean_role, target_user_id),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT notification_email, notification_phone FROM users WHERE LOWER(role)=?",
+                (clean_role,),
+            ).fetchall()
+        for r in rows:
+            if r["notification_email"]:
+                emails.append(r["notification_email"])
+            if r["notification_phone"]:
+                phones.append(r["notification_phone"])
+    return list(dict.fromkeys(emails)), list(dict.fromkeys(phones))
+
+
 def broadcast_alert(
     severity,
     category,
@@ -407,34 +545,87 @@ def broadcast_alert(
     target_user_id=None,
     record_id=None,
     actor_id=None,
+    dedup_key=None,
+    target_doctor_ids=None,
 ):
-    """Create persistent security/clinical alerts for specified target roles."""
+    """Create persistent security/clinical alerts with optional deduplication.
+
+    When ``dedup_key`` is supplied, an existing unacknowledged alert with the
+    same key and target scope prevents duplicate alert insertion. Also triggers
+    optional outside-app Email/SMS alerts when configured in `.env`.
+    """
     clean_sev = (severity or "MEDIUM").strip().upper()
     clean_cat = (category or "SYSTEM").strip().upper()
     now_iso = datetime.now().isoformat()
     created_ids = []
+    email_targets = []
+    sms_targets = []
 
     with _db_session(write=True) as con:
         for role in target_roles:
             clean_role = (role or "").strip().lower()
             if not clean_role:
                 continue
-            cur = con.execute(
-                """INSERT INTO alerts
-                   (severity, category, target_role, target_user_id, record_id, actor_id, message, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    clean_sev,
-                    clean_cat,
-                    clean_role,
-                    target_user_id if clean_role == "patient" else None,
-                    record_id,
-                    actor_id,
-                    message,
-                    now_iso,
-                ),
+
+            if clean_role == "doctor" and target_doctor_ids:
+                scoped_targets = list(dict.fromkeys(str(d) for d in target_doctor_ids if d))
+            elif clean_role in ("patient", "doctor"):
+                scoped_targets = [target_user_id]
+            else:
+                scoped_targets = [None]
+
+            for scoped_user in scoped_targets:
+                if dedup_key:
+                    existing = con.execute(
+                        """SELECT id FROM alerts
+                           WHERE dedup_key=? AND target_role=?
+                             AND COALESCE(target_user_id, '')=COALESCE(?, '')
+                             AND acknowledged=0
+                           LIMIT 1""",
+                        (dedup_key, clean_role, scoped_user),
+                    ).fetchone()
+                    if existing:
+                        continue
+
+                cur = con.execute(
+                    """INSERT INTO alerts
+                       (severity, category, target_role, target_user_id, record_id, actor_id, message, created_at, dedup_key)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        clean_sev,
+                        clean_cat,
+                        clean_role,
+                        scoped_user,
+                        record_id,
+                        actor_id,
+                        message,
+                        now_iso,
+                        dedup_key,
+                    ),
+                )
+                created_ids.append(cur.lastrowid)
+
+        if created_ids:
+            email_targets, sms_targets = _resolve_alert_contact_targets(
+                con,
+                target_roles,
+                target_user_id=target_user_id,
+                target_doctor_ids=target_doctor_ids,
             )
-            created_ids.append(cur.lastrowid)
+
+    if created_ids:
+        try:
+            from modules.notifications import dispatch_external_alerts
+
+            dispatch_external_alerts(
+                severity=clean_sev,
+                category=clean_cat,
+                message=message,
+                email_recipients=email_targets,
+                sms_recipients=sms_targets,
+            )
+        except Exception:
+            pass
     return created_ids
 
 
@@ -444,7 +635,7 @@ def get_alerts_for_role(role, user_id=None, include_acknowledged=False):
         return []
     query = "SELECT * FROM alerts WHERE target_role=?"
     params = [clean_role]
-    if clean_role == "patient" and user_id is not None:
+    if clean_role in ("patient", "doctor") and user_id is not None:
         query += " AND (target_user_id=? OR target_user_id IS NULL)"
         params.append(user_id)
     if not include_acknowledged:
@@ -456,16 +647,35 @@ def get_alerts_for_role(role, user_id=None, include_acknowledged=False):
         return [dict(row) for row in rows]
 
 
+def get_tamper_alerts(limit=200):
+    """Return tamper alert events joined with record owner details for Auditor/Host review."""
+    with _db_session(write=False) as con:
+        rows = con.execute(
+            """SELECT a.id, a.record_id, a.severity, a.message, a.acknowledged,
+                      a.acknowledged_by, a.acknowledged_at, a.created_at, a.target_role,
+                      r.filename AS filename, r.patient_id AS patient_id,
+                      u.full_name AS patient_name
+               FROM alerts a
+               LEFT JOIN records r ON a.record_id = r.id
+               LEFT JOIN users u ON r.patient_id = u.id
+               WHERE a.category='TAMPER_DETECTED' AND a.target_role='auditor'
+               ORDER BY a.id DESC
+               LIMIT ?""",
+            (int(limit),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
 def acknowledge_alert(alert_id, user_id, role):
     clean_role = (role or "").strip().lower()
     now_iso = datetime.now().isoformat()
     with _db_session(write=True) as con:
-        if clean_role == "patient":
+        if clean_role in ("patient", "doctor"):
             cur = con.execute(
                 """UPDATE alerts
                    SET acknowledged=1, acknowledged_by=?, acknowledged_at=?
-                   WHERE id=? AND target_role='patient' AND (target_user_id=? OR target_user_id IS NULL)""",
-                (user_id, now_iso, alert_id, user_id),
+                   WHERE id=? AND target_role=? AND (target_user_id=? OR target_user_id IS NULL)""",
+                (user_id, now_iso, alert_id, clean_role, user_id),
             )
         else:
             cur = con.execute(
@@ -954,12 +1164,21 @@ def get_all_patients():
         return [dict(row) for row in rows]
 
 
-def add_record(record_id, patient_id, filename, filepath, file_hash, cid, record_type="General"):
+def add_record(
+    record_id,
+    patient_id,
+    filename,
+    filepath,
+    file_hash,
+    cid,
+    record_type="General",
+    encrypted_hash=None,
+):
     with _db_session(write=True) as con:
         con.execute(
             """INSERT INTO records
-            (id, patient_id, filename, filepath, file_hash, cid, created_at, record_type)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (id, patient_id, filename, filepath, file_hash, cid, created_at, record_type, encrypted_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 record_id,
                 patient_id,
@@ -969,6 +1188,7 @@ def add_record(record_id, patient_id, filename, filepath, file_hash, cid, record
                 cid,
                 datetime.now().isoformat(),
                 record_type or "General",
+                encrypted_hash,
             ),
         )
 
