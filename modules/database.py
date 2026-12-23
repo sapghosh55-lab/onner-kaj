@@ -9,6 +9,13 @@ from modules.authenticator import is_2fa_mandatory, is_lockout_active
 
 ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT / "database" / "ehr.db"
+MAX_PASSWORD_ATTEMPTS = 5
+PASSWORD_LOCKOUT_SECONDS = 300
+STAFF_ROLE_PREFIXES = {
+    "doctor": "D",
+    "auditor": "A",
+    "admin": "ADM",
+}
 
 
 def connect():
@@ -41,7 +48,7 @@ def verify_password(password, stored):
 
 
 def _migrate_users_table(con):
-    """Safely add 2FA and OTP rate-limiting columns to existing users table."""
+    """Safely add 2FA and password/OTP rate-limiting columns to existing users table."""
     existing_cols = {
         row["name"]
         for row in con.execute("PRAGMA table_info(users)").fetchall()
@@ -53,6 +60,8 @@ def _migrate_users_table(con):
         ("otp_failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
         ("otp_locked_until", "TEXT DEFAULT NULL"),
         ("last_totp_timestep", "INTEGER DEFAULT NULL"),
+        ("password_failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ("password_locked_until", "TEXT DEFAULT NULL"),
     ]
     for col_name, col_def in migrations:
         if col_name not in existing_cols:
@@ -73,6 +82,8 @@ def _sanitize_user(row):
         "totp_enrolled": bool(row["totp_enrolled"]) if "totp_enrolled" in keys else False,
         "otp_failed_attempts": int(row["otp_failed_attempts"] or 0) if "otp_failed_attempts" in keys else 0,
         "otp_locked_until": row["otp_locked_until"] if "otp_locked_until" in keys else None,
+        "password_failed_attempts": int(row["password_failed_attempts"] or 0) if "password_failed_attempts" in keys else 0,
+        "password_locked_until": row["password_locked_until"] if "password_locked_until" in keys else None,
     }
 
 
@@ -137,49 +148,89 @@ def init_db():
 
         _migrate_users_table(con)
 
-        demo_users = [
-            ("D001", "Demo Doctor", "doctor", "doctor123", "doctor"),
-            ("A001", "Demo Auditor", "auditor", "auditor123", "auditor"),
-            ("ADM001", "System Admin", "admin", "admin123", "admin")
-        ]
 
-        for uid, name, username, password, role in demo_users:
-            existing = con.execute(
-                "SELECT id FROM users WHERE username=?",
-                (username,)
-            ).fetchone()
-
-            if not existing:
-                con.execute(
-                    """INSERT INTO users
-                    (id, full_name, username, password_hash, role)
-                    VALUES (?, ?, ?, ?, ?)""",
-                    (uid, name, username, hash_password(password), role)
-                )
+def _next_role_id(con, role, prefix):
+    count = con.execute(
+        "SELECT COUNT(*) FROM users WHERE role=?",
+        (role,)
+    ).fetchone()[0]
+    index = count + 1
+    candidate = f"{prefix}{index:03d}"
+    while con.execute("SELECT 1 FROM users WHERE id=?", (candidate,)).fetchone():
+        index += 1
+        candidate = f"{prefix}{index:03d}"
+    return candidate
 
 
-def register_patient(name, username, password):
+def has_user_with_role(role):
+    clean_role = (role or "").strip().lower()
+    if not clean_role:
+        return False
+    with connect() as con:
+        row = con.execute(
+            "SELECT 1 FROM users WHERE LOWER(role)=? LIMIT 1",
+            (clean_role,)
+        ).fetchone()
+        return row is not None
+
+
+def create_staff_user(full_name, username, password, role):
+    """Create a doctor, auditor, or admin account with a chosen password."""
+    clean_name = (full_name or "").strip()
+    clean_username = (username or "").strip()
+    clean_role = (role or "").strip().lower()
+
+    if clean_role not in STAFF_ROLE_PREFIXES:
+        return False, "Role must be doctor, auditor, or admin."
+    if not clean_name or not clean_username:
+        return False, "Full name and username are required."
+    if not password or len(password) < 8:
+        return False, "Password must contain at least 8 characters."
+
     with connect() as con:
         existing = con.execute(
             "SELECT id FROM users WHERE username=?",
-            (username,)
+            (clean_username,)
+        ).fetchone()
+        if existing:
+            return False, "Username already exists."
+
+        user_id = _next_role_id(con, clean_role, STAFF_ROLE_PREFIXES[clean_role])
+        try:
+            con.execute(
+                """INSERT INTO users
+                (id, full_name, username, password_hash, role)
+                VALUES (?, ?, ?, ?, ?)""",
+                (user_id, clean_name, clean_username, hash_password(password), clean_role)
+            )
+            return True, user_id
+        except sqlite3.Error as e:
+            return False, str(e)
+
+
+def register_patient(name, username, password):
+    clean_name = (name or "").strip()
+    clean_username = (username or "").strip()
+    if not clean_name or not clean_username or not password:
+        return False, "Name, username, and password are required."
+
+    with connect() as con:
+        existing = con.execute(
+            "SELECT id FROM users WHERE username=?",
+            (clean_username,)
         ).fetchone()
 
         if existing:
             return False, "Username already exists"
 
-        count = con.execute(
-            "SELECT COUNT(*) FROM users WHERE role='patient'"
-        ).fetchone()[0]
-
-        patient_id = f"P{count + 1:03d}"
+        patient_id = _next_role_id(con, "patient", "P")
 
         try:
             con.execute(
                 """INSERT INTO users
                 (id, full_name, username, password_hash, role)
                 VALUES (?, ?, ?, ?, ?)""",
-                (patient_id, name, username,
+                (patient_id, clean_name, clean_username,
                  hash_password(password), "patient")
             )
             return True, patient_id
@@ -188,23 +239,96 @@ def register_patient(name, username, password):
             return False, str(e)
 
 
-def authenticate(username, password):
+def authenticate_with_status(
+    username,
+    password,
+    max_attempts=MAX_PASSWORD_ATTEMPTS,
+    lockout_seconds=PASSWORD_LOCKOUT_SECONDS,
+):
+    """Verify credentials with persistent failed-password attempt limiting.
+
+    Returns ``(user_dict_or_none, status_code, meta)`` where ``status_code``
+    is ``"ok"``, ``"locked"``, or ``"invalid"``.
+    """
     clean_username = (username or "").strip()
     if not clean_username or not password:
-        return None
+        return None, "invalid", {"attempts": 0, "max_attempts": max_attempts}
 
+    now = datetime.now()
     with connect() as con:
         user = con.execute(
             "SELECT * FROM users WHERE username=?",
             (clean_username,)
         ).fetchone()
 
-        if user and verify_password(
-            password, user["password_hash"]
-        ):
-            return _sanitize_user(user)
+        if not user:
+            return None, "invalid", {"attempts": 0, "max_attempts": max_attempts}
 
-    return None
+        locked, remaining = is_lockout_active(user["password_locked_until"], now=now)
+        if locked:
+            return None, "locked", {
+                "user_id": user["id"],
+                "role": user["role"],
+                "remaining_seconds": remaining,
+                "attempts": int(user["password_failed_attempts"] or 0),
+                "max_attempts": max_attempts,
+            }
+
+        if verify_password(password, user["password_hash"]):
+            con.execute(
+                """UPDATE users
+                   SET password_failed_attempts=0,
+                       password_locked_until=NULL
+                   WHERE id=?""",
+                (user["id"],)
+            )
+            refreshed = con.execute(
+                "SELECT * FROM users WHERE id=?",
+                (user["id"],)
+            ).fetchone()
+            return _sanitize_user(refreshed), "ok", {
+                "user_id": user["id"],
+                "role": user["role"],
+            }
+
+        prev_attempts = (
+            0
+            if user["password_locked_until"]
+            else int(user["password_failed_attempts"] or 0)
+        )
+        new_attempts = prev_attempts + 1
+        locked_until = None
+        if new_attempts >= max_attempts:
+            locked_until = (now + timedelta(seconds=lockout_seconds)).isoformat()
+
+        con.execute(
+            """UPDATE users
+               SET password_failed_attempts=?,
+                   password_locked_until=?
+               WHERE id=?""",
+            (new_attempts, locked_until, user["id"])
+        )
+
+        if locked_until:
+            return None, "locked", {
+                "user_id": user["id"],
+                "role": user["role"],
+                "remaining_seconds": lockout_seconds,
+                "attempts": new_attempts,
+                "max_attempts": max_attempts,
+            }
+
+        return None, "invalid", {
+            "user_id": user["id"],
+            "role": user["role"],
+            "attempts": new_attempts,
+            "max_attempts": max_attempts,
+        }
+
+
+def authenticate(username, password):
+    user, status, _ = authenticate_with_status(username, password)
+    return user if status == "ok" else None
 
 
 def get_user_by_id(user_id):
@@ -214,7 +338,8 @@ def get_user_by_id(user_id):
         row = con.execute(
             """SELECT id, full_name, username, role,
                       totp_enabled, totp_enrolled,
-                      otp_failed_attempts, otp_locked_until
+                      otp_failed_attempts, otp_locked_until,
+                      password_failed_attempts, password_locked_until
                FROM users WHERE id=?""",
             (user_id,)
         ).fetchone()
@@ -226,7 +351,8 @@ def get_all_users_security_overview():
         rows = con.execute(
             """SELECT id, full_name, username, role,
                       totp_enabled, totp_enrolled,
-                      otp_failed_attempts, otp_locked_until
+                      otp_failed_attempts, otp_locked_until,
+                      password_failed_attempts, password_locked_until
                FROM users ORDER BY role, id"""
         ).fetchall()
         return [_sanitize_user(row) for row in rows]

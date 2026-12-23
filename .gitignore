@@ -12,6 +12,11 @@ __pycache__/
 node_modules/
 
 # Runtime and sensitive data
+database/encryption.key
+database/*.db
+database/*.db-wal
+database/*.db-shm
+uploads/
 Blockchain-EHR/database/encryption.key
 Blockchain-EHR/database/*.db
 Blockchain-EHR/uploads/

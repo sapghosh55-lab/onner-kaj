@@ -18,7 +18,8 @@ from modules.authenticator import (
 from modules.audit import log_event, verify_ledger as verify_audit_ledger
 from modules.cadac import authorize_permission_action, evaluate_access
 from modules.database import (
-    authenticate,
+    MAX_PASSWORD_ATTEMPTS,
+    authenticate_with_status,
     create_auth_session,
     disable_user_totp,
     get_active_permissions,
@@ -35,6 +36,7 @@ from modules.database import (
     get_user_by_id,
     get_user_totp_state,
     has_access,
+    has_user_with_role,
     init_db,
     mark_auth_session_otp_verified,
     record_otp_failure,
@@ -512,6 +514,12 @@ if auth_stage == "unauthenticated":
 
     st.subheader("Welcome to Blockchain EHR")
 
+    if not has_user_with_role("admin"):
+        st.info(
+            "Host administrator account is not configured yet. "
+            "Run setup_host.py on the Host computer to create the Host (admin), Doctor, and Auditor accounts."
+        )
+
     login_tab, register_tab = st.tabs(
         ["Login", "Patient Registration"]
     )
@@ -538,9 +546,11 @@ if auth_stage == "unauthenticated":
                 if not clean_username or not password:
                     st.warning("Please enter both username and password.")
                 else:
-                    authenticated_user = authenticate(clean_username, password)
+                    authenticated_user, auth_status, auth_meta = authenticate_with_status(
+                        clean_username, password
+                    )
 
-                    if authenticated_user:
+                    if auth_status == "ok" and authenticated_user:
                         record_event(
                             authenticated_user["id"],
                             "PASSWORD_VERIFIED",
@@ -573,11 +583,29 @@ if auth_stage == "unauthenticated":
 
                         st.rerun()
 
-                    else:
+                    elif auth_status == "locked":
+                        actor = auth_meta.get("user_id") or clean_username
                         record_event(
-                            clean_username,
+                            actor,
+                            "LOGIN_LOCKED",
+                            f"Account password login locked ({auth_meta.get('remaining_seconds', 0)}s remaining)",
+                        )
+                        st.error(
+                            f"Too many failed password attempts. Try again in {auth_meta.get('remaining_seconds', 0)} seconds."
+                        )
+
+                    else:
+                        actor = auth_meta.get("user_id") or clean_username
+                        attempts = auth_meta.get("attempts", 0)
+                        detail = (
+                            f"Invalid password attempt ({attempts}/{MAX_PASSWORD_ATTEMPTS})"
+                            if attempts
+                            else "Invalid username or password"
+                        )
+                        record_event(
+                            actor,
                             "LOGIN_FAILED",
-                            "Invalid username or password",
+                            detail,
                         )
                         st.error("Invalid username or password")
 
@@ -633,12 +661,6 @@ if auth_stage == "unauthenticated":
                         )
                     else:
                         st.error(result)
-
-    st.info(
-        "Demo Doctor: doctor / doctor123 | "
-        "Demo Auditor: auditor / auditor123 | "
-        "Demo Admin: admin / admin123"
-    )
 
     st.stop()
 
