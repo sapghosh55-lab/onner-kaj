@@ -21,6 +21,7 @@ from modules.database import (
     MAX_PASSWORD_ATTEMPTS,
     authenticate_with_status,
     create_auth_session,
+    create_staff_user,
     disable_user_totp,
     get_active_permissions,
     get_all_patients,
@@ -69,6 +70,35 @@ st.set_page_config(
 init_db()
 
 
+ROLE_DISPLAY = {
+    "patient": {
+        "label": "Patient",
+        "icon": ":material/person:",
+        "summary": "Upload medical records, verify integrity, and manage doctor consent.",
+    },
+    "doctor": {
+        "label": "Doctor",
+        "icon": ":material/stethoscope:",
+        "summary": "Request patient consent and view approved records (2FA required).",
+    },
+    "admin": {
+        "label": "Host",
+        "icon": ":material/dns:",
+        "summary": "Create Doctor & Auditor accounts and monitor system integrity (2FA required).",
+    },
+    "auditor": {
+        "label": "Auditor",
+        "icon": ":material/fact_check:",
+        "summary": "Inspect audit logs, ledger chain, and file integrity (2FA required).",
+    },
+}
+
+
+def _role_label(role):
+    key = (role or "").strip().lower()
+    return ROLE_DISPLAY.get(key, {}).get("label", key.capitalize() or "Unknown")
+
+
 def _init_session_state():
     """Initialize authentication and 2FA workflow session state keys."""
     st.session_state.setdefault("auth_token", None)
@@ -77,6 +107,7 @@ def _init_session_state():
     st.session_state.setdefault("username", None)
     st.session_state.setdefault("role", None)
     st.session_state.setdefault("authenticated", False)
+    st.session_state.setdefault("selected_login_role", None)
     st.session_state.setdefault("pending_totp_secret", None)
     st.session_state.setdefault("pending_totp_user_id", None)
     st.session_state.setdefault("patient_2fa_setup_active", False)
@@ -294,7 +325,7 @@ def render_security_settings(user):
 
     with st.container(border=True):
         c1, c2 = st.columns(2)
-        c1.metric("Account role", fresh_user["role"].capitalize())
+        c1.metric("Account role", _role_label(fresh_user["role"]))
         if mandatory:
             c2.metric("2FA status", "Enabled (Mandatory)")
         elif enabled:
@@ -304,7 +335,7 @@ def render_security_settings(user):
 
     if mandatory:
         st.info(
-            f"Two-factor authentication is mandatory for the {fresh_user['role']} role "
+            f"Two-factor authentication is mandatory for the {_role_label(fresh_user['role'])} role "
             "and is active on your account. It cannot be disabled.",
             icon=":material/verified_user:",
         )
@@ -433,7 +464,7 @@ def render_pending_sidebar(user, stage_label):
     st.sidebar.title("🏥 Blockchain EHR")
     st.sidebar.warning(f"Verification required: {stage_label}")
     st.sidebar.write(f"User: {user['full_name']}")
-    st.sidebar.write(f"Role: {user['role'].upper()}")
+    st.sidebar.write(f"Role: {_role_label(user['role']).upper()}")
     if st.sidebar.button(
         "Cancel and sign out",
         key="pending_logout_btn",
@@ -520,9 +551,134 @@ auth_stage, user = resolve_auth_context()
 # STEP 1 & 2: LOGIN AND REGISTRATION
 # ----------------------------------
 
-if auth_stage == "unauthenticated":
+def _handle_role_login(expected_role, username, password):
+    """Authenticate credentials and enforce server-side DB role matching."""
+    if expected_role not in ROLE_DISPLAY:
+        st.session_state.selected_login_role = None
+        st.error("Please select a valid role.")
+        return
 
-    st.subheader("Welcome to Blockchain EHR")
+    clean_username = (username or "").strip()
+    if not clean_username or not password:
+        st.warning("Please enter both username and password.")
+        return
+
+    authenticated_user, auth_status, auth_meta = authenticate_with_status(
+        clean_username, password
+    )
+
+    if auth_status == "ok" and authenticated_user:
+        actual_role = (authenticated_user.get("role") or "").strip().lower()
+        if actual_role != expected_role:
+            # Never reveal the account's actual role and never start a session.
+            record_event(
+                authenticated_user["id"],
+                "WRONG_ROLE_LOGIN_ATTEMPT",
+                f"Attempted portal: {expected_role}",
+            )
+            st.error("Invalid credentials for the selected role.")
+            return
+
+        record_event(
+            authenticated_user["id"],
+            "PASSWORD_VERIFIED",
+            f"Role: {actual_role} | Password verified",
+        )
+
+        mandatory = is_2fa_mandatory(actual_role)
+        has_2fa = (
+            bool(authenticated_user["totp_enabled"])
+            and bool(authenticated_user["totp_enrolled"])
+        )
+        needs_2fa = mandatory or has_2fa
+
+        token = create_auth_session(
+            authenticated_user["id"],
+            otp_verified=not needs_2fa,
+        )
+        st.session_state.auth_token = token
+        st.session_state.user = authenticated_user
+        st.session_state.selected_login_role = None
+        st.session_state.pending_totp_secret = None
+        st.session_state.pending_totp_user_id = None
+        st.session_state.mandatory_enroll_logged_for = None
+
+        if not needs_2fa:
+            record_event(
+                authenticated_user["id"],
+                "USER_LOGIN",
+                f"Role: {actual_role} | Authenticated without optional 2FA",
+            )
+
+        st.rerun()
+
+    elif auth_status == "locked":
+        actor = auth_meta.get("user_id") or clean_username
+        record_event(
+            actor,
+            "LOGIN_LOCKED",
+            f"Account password login locked ({auth_meta.get('remaining_seconds', 0)}s remaining)",
+        )
+        st.error(
+            f"Too many failed password attempts. Try again in {auth_meta.get('remaining_seconds', 0)} seconds."
+        )
+
+    else:
+        actor = auth_meta.get("user_id") or clean_username
+        attempts = auth_meta.get("attempts", 0)
+        detail = (
+            f"Invalid password attempt ({attempts}/{MAX_PASSWORD_ATTEMPTS})"
+            if attempts
+            else "Invalid username or password"
+        )
+        record_event(actor, "LOGIN_FAILED", detail)
+        st.error("Invalid credentials for the selected role.")
+
+
+def _render_patient_registration_form():
+    with st.form("register_form"):
+        name = st.text_input("Full Name", key="reg_name")
+        new_username = st.text_input("Create Username", key="reg_username")
+        new_password = st.text_input(
+            "Create Password",
+            type="password",
+            key="reg_password",
+        )
+        confirm_password = st.text_input(
+            "Confirm Password",
+            type="password",
+            key="reg_confirm_password",
+        )
+        register_button = st.form_submit_button(
+            "Register as Patient",
+            width="stretch",
+        )
+
+    if register_button:
+        if not name.strip() or not new_username.strip():
+            st.error("Please fill all required fields")
+        elif len(new_password) < 8:
+            st.error("Password must contain at least 8 characters")
+        elif new_password != confirm_password:
+            st.error("Passwords do not match")
+        else:
+            success, result = register_patient(
+                name.strip(),
+                new_username.strip(),
+                new_password,
+            )
+            if success:
+                st.success(f"Registration successful! Your Patient ID is {result}")
+                record_event(
+                    result,
+                    "PATIENT_REGISTERED",
+                    "New patient account created",
+                )
+            else:
+                st.error(result)
+
+
+if auth_stage == "unauthenticated":
 
     if not has_user_with_role("admin"):
         st.info(
@@ -530,150 +686,89 @@ if auth_stage == "unauthenticated":
             "Run setup_host.py on the Host computer to create the Host (admin), Doctor, and Auditor accounts."
         )
 
-    with st.expander("Remote access & host guide"):
-        _render_host_guide()
+    selected_role = st.session_state.get("selected_login_role")
+    if selected_role not in ROLE_DISPLAY:
+        selected_role = None
+        st.session_state.selected_login_role = None
 
-    login_tab, register_tab = st.tabs(
-        ["Login", "Patient Registration"]
-    )
+    if selected_role is None:
+        st.subheader("Select your role to continue")
 
-    with login_tab:
+        role_order = ("patient", "doctor", "admin", "auditor")
+        for row_start in (0, 2):
+            cols = st.columns(2)
+            for col_idx, role_key in enumerate(role_order[row_start : row_start + 2]):
+                meta = ROLE_DISPLAY[role_key]
+                with cols[col_idx]:
+                    with st.container(border=True, height="stretch"):
+                        st.markdown(f"### {meta['icon']} {meta['label']}")
+                        st.write(meta["summary"])
+                        if st.button(
+                            f"Continue as {meta['label']}",
+                            key=f"select_role_{role_key}",
+                            icon=meta["icon"],
+                            type="primary",
+                            width="stretch",
+                        ):
+                            st.session_state.selected_login_role = role_key
+                            st.rerun()
 
-        with st.form("login_form"):
+        with st.expander("Remote access & host guide"):
+            _render_host_guide()
 
-            username = st.text_input("Username", key="login_username")
-            password = st.text_input(
-                "Password",
-                type="password",
-                key="login_password",
+    else:
+        role_meta = ROLE_DISPLAY[selected_role]
+        if st.button(
+            "Back",
+            key="back_to_role_select",
+            icon=":material/arrow_back:",
+        ):
+            st.session_state.selected_login_role = None
+            st.rerun()
+
+        st.subheader(f"{role_meta['label']} Login")
+        if selected_role == "admin":
+            st.caption("Host (System Administrator) portal — mandatory TOTP 2FA applies.")
+        elif selected_role in ("doctor", "auditor"):
+            st.caption(
+                f"{role_meta['label']} accounts are created by the Host — mandatory TOTP 2FA applies."
             )
 
-            login_button = st.form_submit_button(
-                "Login",
-                width="stretch",
-                type="primary",
-            )
+        if selected_role == "patient":
+            login_tab, register_tab = st.tabs(["Login", "Patient Registration"])
+            with login_tab:
+                with st.form("login_form"):
+                    username = st.text_input("Username", key="login_username")
+                    password = st.text_input(
+                        "Password",
+                        type="password",
+                        key="login_password",
+                    )
+                    login_button = st.form_submit_button(
+                        "Login as Patient",
+                        width="stretch",
+                        type="primary",
+                    )
+                if login_button:
+                    _handle_role_login("patient", username, password)
 
+            with register_tab:
+                _render_patient_registration_form()
+        else:
+            with st.form("login_form"):
+                username = st.text_input("Username", key="login_username")
+                password = st.text_input(
+                    "Password",
+                    type="password",
+                    key="login_password",
+                )
+                login_button = st.form_submit_button(
+                    f"Login as {role_meta['label']}",
+                    width="stretch",
+                    type="primary",
+                )
             if login_button:
-                clean_username = (username or "").strip()
-                if not clean_username or not password:
-                    st.warning("Please enter both username and password.")
-                else:
-                    authenticated_user, auth_status, auth_meta = authenticate_with_status(
-                        clean_username, password
-                    )
-
-                    if auth_status == "ok" and authenticated_user:
-                        record_event(
-                            authenticated_user["id"],
-                            "PASSWORD_VERIFIED",
-                            f"Role: {authenticated_user['role']} | Password verified",
-                        )
-
-                        mandatory = is_2fa_mandatory(authenticated_user["role"])
-                        has_2fa = (
-                            bool(authenticated_user["totp_enabled"])
-                            and bool(authenticated_user["totp_enrolled"])
-                        )
-                        needs_2fa = mandatory or has_2fa
-
-                        token = create_auth_session(
-                            authenticated_user["id"],
-                            otp_verified=not needs_2fa,
-                        )
-                        st.session_state.auth_token = token
-                        st.session_state.user = authenticated_user
-                        st.session_state.pending_totp_secret = None
-                        st.session_state.pending_totp_user_id = None
-                        st.session_state.mandatory_enroll_logged_for = None
-
-                        if not needs_2fa:
-                            record_event(
-                                authenticated_user["id"],
-                                "USER_LOGIN",
-                                f"Role: {authenticated_user['role']} | Authenticated without optional 2FA",
-                            )
-
-                        st.rerun()
-
-                    elif auth_status == "locked":
-                        actor = auth_meta.get("user_id") or clean_username
-                        record_event(
-                            actor,
-                            "LOGIN_LOCKED",
-                            f"Account password login locked ({auth_meta.get('remaining_seconds', 0)}s remaining)",
-                        )
-                        st.error(
-                            f"Too many failed password attempts. Try again in {auth_meta.get('remaining_seconds', 0)} seconds."
-                        )
-
-                    else:
-                        actor = auth_meta.get("user_id") or clean_username
-                        attempts = auth_meta.get("attempts", 0)
-                        detail = (
-                            f"Invalid password attempt ({attempts}/{MAX_PASSWORD_ATTEMPTS})"
-                            if attempts
-                            else "Invalid username or password"
-                        )
-                        record_event(
-                            actor,
-                            "LOGIN_FAILED",
-                            detail,
-                        )
-                        st.error("Invalid username or password")
-
-    with register_tab:
-
-        with st.form("register_form"):
-
-            name = st.text_input("Full Name", key="reg_name")
-            new_username = st.text_input("Create Username", key="reg_username")
-            new_password = st.text_input(
-                "Create Password",
-                type="password",
-                key="reg_password",
-            )
-
-            confirm_password = st.text_input(
-                "Confirm Password",
-                type="password",
-                key="reg_confirm_password",
-            )
-
-            register_button = st.form_submit_button(
-                "Register as Patient",
-                width="stretch",
-            )
-
-            if register_button:
-
-                if not name.strip() or not new_username.strip():
-                    st.error("Please fill all required fields")
-
-                elif len(new_password) < 8:
-                    st.error("Password must contain at least 8 characters")
-
-                elif new_password != confirm_password:
-                    st.error("Passwords do not match")
-
-                else:
-                    success, result = register_patient(
-                        name.strip(),
-                        new_username.strip(),
-                        new_password,
-                    )
-
-                    if success:
-                        st.success(
-                            f"Registration successful! Your Patient ID is {result}"
-                        )
-                        record_event(
-                            result,
-                            "PATIENT_REGISTERED",
-                            "New patient account created",
-                        )
-                    else:
-                        st.error(result)
+                _handle_role_login(selected_role, username, password)
 
     st.stop()
 
@@ -695,7 +790,7 @@ if auth_stage == "mandatory_enroll":
 
     st.header("🔐 Mandatory Two-Factor Authentication Setup")
     st.warning(
-        f"Two-factor authentication is mandatory for the {user['role'].upper()} role. "
+        f"Two-factor authentication is mandatory for the {_role_label(user['role']).upper()} role. "
         "You must complete TOTP enrollment before accessing your dashboard.",
         icon=":material/lock:",
     )
@@ -841,7 +936,7 @@ st.sidebar.success(
 )
 
 st.sidebar.write(f"User ID: {user['id']}")
-st.sidebar.write(f"Role: {user['role'].upper()}")
+st.sidebar.write(f"Role: {_role_label(user['role']).upper()}")
 
 if is_2fa_mandatory(user["role"]):
     st.sidebar.info("2FA: Enabled (Mandatory)")
@@ -1228,11 +1323,12 @@ def render_auditor_dashboard(current_user):
 def render_admin_dashboard(current_user):
     _require_role("admin", auth_stage, current_user)
 
-    st.header("🛡️ Administrator Dashboard")
+    st.header("🖥️ Host Dashboard")
+    st.caption("Manage Doctor and Auditor accounts, monitor system status, audit logs, and ledger integrity.")
 
     overview_tab, audit_tab, ledger_tab, records_tab, security_tab = st.tabs(
         [
-            "Users & 2FA Status",
+            "Accounts & Status",
             "Audit Logs",
             "Blockchain Ledger",
             "Record Integrity",
@@ -1244,6 +1340,7 @@ def render_admin_dashboard(current_user):
         st.subheader("Host status & user 2FA overview")
         with st.expander("Remote access & host guide"):
             _render_host_guide()
+
         users_overview = get_all_users_security_overview()
         patients = get_all_patients()
         all_records = get_all_records()
@@ -1253,13 +1350,73 @@ def render_admin_dashboard(current_user):
         m2.metric("Registered patients", len(patients))
         m3.metric("Stored records", len(all_records))
 
+        st.divider()
+        st.subheader("Create Doctor or Auditor Account")
+        with st.form("host_create_staff_form"):
+            staff_role = st.selectbox(
+                "Account Role",
+                ["doctor", "auditor"],
+                format_func=lambda r: _role_label(r),
+                key="host_staff_role",
+            )
+            staff_name = st.text_input("Full Name", key="host_staff_name")
+            staff_username = st.text_input("Username", key="host_staff_username")
+            staff_password = st.text_input(
+                "Password (minimum 8 characters)",
+                type="password",
+                key="host_staff_password",
+            )
+            staff_confirm = st.text_input(
+                "Confirm Password",
+                type="password",
+                key="host_staff_confirm",
+            )
+            create_staff_btn = st.form_submit_button(
+                "Create Account",
+                type="primary",
+                width="content",
+            )
+
+        if create_staff_btn:
+            _require_role("admin", auth_stage, current_user)
+            if staff_role not in ("doctor", "auditor"):
+                st.error("Host can only create Doctor or Auditor accounts here.")
+            elif not staff_name.strip() or not staff_username.strip():
+                st.error("Full name and username are required.")
+            elif len(staff_password) < 8:
+                st.error("Password must contain at least 8 characters.")
+            elif staff_password != staff_confirm:
+                st.error("Passwords do not match.")
+            else:
+                ok_create, res_create = create_staff_user(
+                    staff_name.strip(),
+                    staff_username.strip(),
+                    staff_password,
+                    staff_role,
+                )
+                if ok_create:
+                    record_event(
+                        current_user["id"],
+                        "STAFF_ACCOUNT_CREATED",
+                        f"Created {staff_role} account {res_create}",
+                    )
+                    st.success(
+                        f"Created {_role_label(staff_role)} account ({res_create}). "
+                        "They must enroll in 2FA on first login."
+                    )
+                    st.rerun()
+                else:
+                    st.error(res_create)
+
+        st.divider()
+        st.subheader("Registered Accounts & 2FA Status")
         if users_overview:
             rows = [
                 {
                     "User ID": u["id"],
                     "Full Name": u["full_name"],
                     "Username": u["username"],
-                    "Role": u["role"].upper(),
+                    "Role": _role_label(u["role"]).upper(),
                     "2FA Policy": "Mandatory" if is_2fa_mandatory(u["role"]) else "Optional",
                     "2FA Enabled": "Yes" if u["totp_enabled"] else "No",
                     "2FA Enrolled": "Yes" if u["totp_enrolled"] else "No",

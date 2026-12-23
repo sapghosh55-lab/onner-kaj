@@ -115,6 +115,7 @@ class Phase0SecurityTests(unittest.TestCase):
         ok, _ = db.create_staff_user("Host One", "host1", "HostPass!2026", "admin")
         self.assertTrue(ok)
 
+        at.button(key="select_role_admin").click().run()
         for _ in range(db.MAX_PASSWORD_ATTEMPTS):
             at.text_input(key="login_username").set_value("host1")
             at.text_input(key="login_password").set_value("WrongPass!999")
