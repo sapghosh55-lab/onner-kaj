@@ -38,7 +38,7 @@ from modules.database import (
     authenticate_with_status,
     broadcast_alert,
     create_auth_session,
-    create_staff_user,
+    create_staff_account_as_host,
     disable_user_totp,
     ensure_user_zkp_keys,
     get_active_emergency_access,
@@ -51,6 +51,7 @@ from modules.database import (
     get_all_users_security_overview,
     get_audit_logs,
     get_auth_session,
+    get_database_identity,
     get_doctor_active_permissions,
     get_ledger,
     get_patient_access_history,
@@ -69,7 +70,7 @@ from modules.database import (
     init_db,
     mark_auth_session_otp_verified,
     record_otp_failure,
-    register_patient,
+    register_public_user,
     request_access,
     reset_otp_failures,
     revoke_auth_session,
@@ -672,102 +673,141 @@ def render_pending_sidebar(user, stage_label):
 
 def _render_host_guide():
     st.markdown(
-        "- **Host computer:** Runs this app, the SQLite database, the encryption key, and encrypted medical files. "
+        "- **Host computer:** Only the Host laptop runs `start_host.ps1` (which runs this app, the SQLite database, the encryption key, and encrypted medical files). "
         "**The Host must stay powered on and online** while other users connect.\n"
-        "- **Patient, Doctor, and Auditor computers:** Need only a web browser connected to the Host's private "
-        "**Tailscale** network (`http://<host-tailscale-ip>:8501`).\n"
+        "- **Patient, Doctor, and Auditor computers:** Run nothing locally—open `http://<host-tailscale-ip>:8501` in a browser connected to the Host's private "
+        "**Tailscale** network, never `localhost`.\n"
         "- **Network safety:** Do not open router ports or expose this app to the public internet. Keep `database/` and `encryption.key` only on the Host."
     )
 
 
+def _render_db_identity_sidebar(db_identity):
+    """Show Host machine name, short database ID, and account count in the sidebar."""
+    st.sidebar.caption(
+        f"**Host:** `{db_identity['host_name']}`  \n"
+        f"**Database ID:** `{db_identity['db_id']}`  \n"
+        f"**Accounts:** {db_identity['account_count']}"
+    )
+
+
+def _preserve_filter_option(options, key):
+    current = st.session_state.get(key)
+    if current and current not in options:
+        return [*options, current]
+    return options
+
+
 def _render_audit_logs_tab(key_prefix="auditor"):
-    logs = get_audit_logs()
-    users_map = get_all_users_map()
+    @st.fragment(run_every="5s")
+    def _live_audit_logs():
+        logs = get_audit_logs()
+        users_map = get_all_users_map()
 
-    st.metric("Total Audit Events", len(logs))
-    if not logs:
-        st.info("No audit events recorded.")
-        return
+        st.metric("Total Audit Events", len(logs))
+        if not logs:
+            st.info("No audit events recorded.")
+            return
 
-    enriched = []
-    for entry in logs:
-        actor_id = str(entry.get("actor") or "")
-        user_info = users_map.get(actor_id)
-        if user_info:
-            actor_label = f"{user_info['full_name']} ({actor_id})"
-            actor_role = _role_label(user_info["role"])
-        else:
-            actor_label = actor_id
-            actor_role = "System"
-        ts = str(entry.get("timestamp") or "")
-        enriched.append(
-            {
-                "ID": entry.get("id"),
-                "Time": ts,
-                "Date": ts[:10],
-                "User": actor_label,
-                "Role": actor_role,
-                "Event": str(entry.get("event") or ""),
-                "Details": str(entry.get("details") or ""),
-                "_actor_id": actor_id,
-            }
+        enriched = []
+        for entry in logs:
+            actor_id = str(entry.get("actor") or "")
+            user_info = users_map.get(actor_id)
+            if user_info:
+                actor_label = f"{user_info['full_name']} ({actor_id})"
+                actor_role = _role_label(user_info["role"])
+            else:
+                actor_label = actor_id
+                actor_role = "System"
+            ts = str(entry.get("timestamp") or "")
+            enriched.append(
+                {
+                    "ID": entry.get("id"),
+                    "Time": ts,
+                    "Date": ts[:10],
+                    "User": actor_label,
+                    "Role": actor_role,
+                    "Event": str(entry.get("event") or ""),
+                    "Details": str(entry.get("details") or ""),
+                    "_actor_id": actor_id,
+                }
+            )
+
+        f1, f2, f3 = st.columns(3)
+        with f1:
+            search_text = st.text_input(
+                "Search logs",
+                placeholder="Search user, event, or details...",
+                key=f"{key_prefix}_log_search",
+            ).strip().lower()
+        with f2:
+            role_key = f"{key_prefix}_log_role_filter"
+            role_options = _preserve_filter_option(
+                ["All", *sorted({row["Role"] for row in enriched})],
+                role_key,
+            )
+            selected_role = st.selectbox("Filter by role", role_options, key=role_key)
+        with f3:
+            event_key = f"{key_prefix}_log_event_filter"
+            event_options = _preserve_filter_option(
+                ["All", *sorted({row["Event"] for row in enriched})],
+                event_key,
+            )
+            selected_event = st.selectbox("Filter by event", event_options, key=event_key)
+
+        f4, f5, f6 = st.columns(3)
+        with f4:
+            user_key = f"{key_prefix}_log_user_filter"
+            user_options = _preserve_filter_option(
+                ["All", *sorted({row["User"] for row in enriched})],
+                user_key,
+            )
+            selected_user = st.selectbox("Filter by user", user_options, key=user_key)
+        dates = sorted({row["Date"] for row in enriched if row["Date"]})
+        with f5:
+            from_key = f"{key_prefix}_log_from_date"
+            from_options = _preserve_filter_option(["All", *dates], from_key)
+            start_date = st.selectbox("From date", from_options, key=from_key)
+        with f6:
+            to_key = f"{key_prefix}_log_to_date"
+            to_options = _preserve_filter_option(["All", *dates[::-1]], to_key)
+            end_date = st.selectbox("To date", to_options, key=to_key)
+
+        filtered = []
+        for row in enriched:
+            if selected_role != "All" and row["Role"] != selected_role:
+                continue
+            if selected_event != "All" and row["Event"] != selected_event:
+                continue
+            if selected_user != "All" and row["User"] != selected_user:
+                continue
+            if start_date != "All" and row["Date"] < start_date:
+                continue
+            if end_date != "All" and row["Date"] > end_date:
+                continue
+            if search_text:
+                hay = f"{row['User']} {row['Role']} {row['Event']} {row['Details']} {row['Time']}".lower()
+                if search_text not in hay:
+                    continue
+            filtered.append({k: v for k, v in row.items() if k != "_actor_id"})
+
+        st.caption(
+            f"Showing {len(filtered)} of {len(enriched)} audit event(s). "
+            "Read-only view (no medical file contents). Auto-refreshes every 5s."
+        )
+        filtered_df = pd.DataFrame(filtered)
+        st.dataframe(
+            filtered_df,
+            alt="Filtered read-only system audit logs",
+        )
+        st.download_button(
+            "Export Audit Logs (CSV)",
+            data=filtered_df.to_csv(index=False).encode("utf-8"),
+            file_name="audit_logs.csv",
+            mime="text/csv",
+            key=f"{key_prefix}_export_logs_csv_btn",
         )
 
-    f1, f2, f3 = st.columns(3)
-    with f1:
-        search_text = st.text_input(
-            "Search logs",
-            placeholder="Search user, event, or details...",
-            key=f"{key_prefix}_log_search",
-        ).strip().lower()
-    with f2:
-        role_options = ["All", *sorted({row["Role"] for row in enriched})]
-        selected_role = st.selectbox("Filter by role", role_options, key=f"{key_prefix}_log_role_filter")
-    with f3:
-        event_options = ["All", *sorted({row["Event"] for row in enriched})]
-        selected_event = st.selectbox("Filter by event", event_options, key=f"{key_prefix}_log_event_filter")
-
-    f4, f5, f6 = st.columns(3)
-    with f4:
-        user_options = ["All", *sorted({row["User"] for row in enriched})]
-        selected_user = st.selectbox("Filter by user", user_options, key=f"{key_prefix}_log_user_filter")
-    dates = sorted({row["Date"] for row in enriched if row["Date"]})
-    with f5:
-        start_date = st.selectbox("From date", ["All", *dates], key=f"{key_prefix}_log_from_date")
-    with f6:
-        end_date = st.selectbox("To date", ["All", *dates[::-1]], key=f"{key_prefix}_log_to_date")
-
-    filtered = []
-    for row in enriched:
-        if selected_role != "All" and row["Role"] != selected_role:
-            continue
-        if selected_event != "All" and row["Event"] != selected_event:
-            continue
-        if selected_user != "All" and row["User"] != selected_user:
-            continue
-        if start_date != "All" and row["Date"] < start_date:
-            continue
-        if end_date != "All" and row["Date"] > end_date:
-            continue
-        if search_text:
-            hay = f"{row['User']} {row['Role']} {row['Event']} {row['Details']} {row['Time']}".lower()
-            if search_text not in hay:
-                continue
-        filtered.append({k: v for k, v in row.items() if k != "_actor_id"})
-
-    st.caption(f"Showing {len(filtered)} of {len(enriched)} audit event(s). Read-only view (no medical file contents).")
-    filtered_df = pd.DataFrame(filtered)
-    st.dataframe(
-        filtered_df,
-        alt="Filtered read-only system audit logs",
-    )
-    st.download_button(
-        "Export Audit Logs (CSV)",
-        data=filtered_df.to_csv(index=False).encode("utf-8"),
-        file_name="audit_logs.csv",
-        mime="text/csv",
-        key=f"{key_prefix}_export_logs_csv_btn",
-    )
+    _live_audit_logs()
 
 
 def _render_ledger_tab(key_prefix="auditor"):
@@ -795,28 +835,32 @@ def _render_ledger_tab(key_prefix="auditor"):
     with col_time:
         st.caption(f"Last ledger verification: `{last_ledger_check}`")
 
-    ledger_check = verify_audit_ledger()
-    label = "Hyperledger Fabric Ledger" if bc_status.get("fabric_reachable") else "SQLite Hash-Chain Ledger"
-    if ledger_check.get("valid"):
-        st.success(f"{_format_status_badge('verified')} | {label}: VALID — {ledger_check.get('message', '')}")
-    else:
-        st.error(f"{_format_status_badge('tampered')} | {label}: INVALID — {ledger_check.get('message', '')}")
+    @st.fragment(run_every="5s")
+    def _live_ledger():
+        ledger_check = verify_audit_ledger()
+        label = "Hyperledger Fabric Ledger" if bc_status.get("fabric_reachable") else "SQLite Hash-Chain Ledger"
+        if ledger_check.get("valid"):
+            st.success(f"{_format_status_badge('verified')} | {label}: VALID — {ledger_check.get('message', '')}")
+        else:
+            st.error(f"{_format_status_badge('tampered')} | {label}: INVALID — {ledger_check.get('message', '')}")
 
-    ledger = get_ledger()
-    st.metric("Total Ledger Entries", len(ledger))
-    if ledger:
-        ledger_df = pd.DataFrame(ledger)
-        st.dataframe(
-            ledger_df,
-            alt="Audit ledger entries",
-        )
-        st.download_button(
-            "Export Ledger Entries (CSV)",
-            data=ledger_df.to_csv(index=False).encode("utf-8"),
-            file_name="audit_ledger.csv",
-            mime="text/csv",
-            key=f"{key_prefix}_export_ledger_csv_btn",
-        )
+        ledger = get_ledger()
+        st.metric("Total Ledger Entries", len(ledger))
+        if ledger:
+            ledger_df = pd.DataFrame(ledger)
+            st.dataframe(
+                ledger_df,
+                alt="Audit ledger entries",
+            )
+            st.download_button(
+                "Export Ledger Entries (CSV)",
+                data=ledger_df.to_csv(index=False).encode("utf-8"),
+                file_name="audit_ledger.csv",
+                mime="text/csv",
+                key=f"{key_prefix}_export_ledger_csv_btn",
+            )
+
+    _live_ledger()
 
 
 def _host_resource_availability() -> float:
@@ -1050,6 +1094,8 @@ st.caption(
 st.divider()
 
 auth_stage, user = resolve_auth_context()
+db_identity = get_database_identity()
+_render_db_identity_sidebar(db_identity)
 
 
 # ----------------------------------
@@ -1155,12 +1201,15 @@ def _handle_role_login(expected_role, username, password):
 
 
 def _render_role_registration_form(role_key):
-    """Render account registration for the selected role (Patient, Doctor, Host, Auditor)."""
-    role_label = _role_label(role_key)
-    if is_2fa_mandatory(role_key):
-        st.caption(
-            f"Create a new {role_label} account. Mandatory TOTP 2FA setup will run when you first sign in."
+    """Render public self-registration for Patient accounts only."""
+    if role_key != "patient":
+        st.error(
+            "Public registration is allowed for Patient accounts only. "
+            "Doctor and Auditor accounts must be created by a logged-in Host."
         )
+        return
+
+    role_label = _role_label(role_key)
 
     with st.form("register_form"):
         name = st.text_input("Full Name", key="reg_name")
@@ -1189,46 +1238,38 @@ def _render_role_registration_form(role_key):
         elif new_password != confirm_password:
             st.error("Passwords do not match.")
         else:
-            if role_key == "patient":
-                success, result = register_patient(
-                    name.strip(),
-                    new_username.strip(),
-                    new_password,
-                )
-                event_name = "PATIENT_REGISTERED"
-                event_detail = "New patient account registered"
-            else:
-                success, result = create_staff_user(
-                    name.strip(),
-                    new_username.strip(),
-                    new_password,
-                    role_key,
-                )
-                event_name = "STAFF_ACCOUNT_CREATED"
-                event_detail = f"New {role_key} account registered"
+            success, result = register_public_user(
+                name.strip(),
+                new_username.strip(),
+                new_password,
+                role=role_key,
+            )
 
             if success:
-                record_event(result, event_name, event_detail)
-                if is_2fa_mandatory(role_key):
-                    st.success(
-                        f"Registration successful! Your {role_label} ID is `{result}`. "
-                        "Switch to the **Login** tab to sign in and complete mandatory 2FA setup."
-                    )
-                else:
-                    st.success(
-                        f"Registration successful! Your Patient ID is `{result}`. "
-                        "Switch to the **Login** tab to sign in."
-                    )
+                record_event(result, "PATIENT_REGISTERED", "New patient account registered")
+                st.success(
+                    f"Registration successful! Your Patient ID is `{result}`. "
+                    "Switch to the **Login** tab to sign in."
+                )
             else:
                 st.error(result)
 
 
 if auth_stage == "unauthenticated":
 
-    if not has_user_with_role("admin"):
+    st.info(
+        f"**Connected Server** — Host: `{db_identity['host_name']}` | "
+        f"Database ID: `{db_identity['db_id']}` | "
+        f"Accounts: **{db_identity['account_count']}**"
+    )
+
+    if not db_identity["has_host"]:
+        st.warning(
+            "This computer has an empty database. If you are not the Host, close this app and open the Host's URL."
+        )
         st.info(
             "Host administrator account is not configured yet. "
-            "Select Host below to register a Host account, or run setup_host.py on the Host computer."
+            "On the Host computer, run setup_host.py to create the first Host account."
         )
 
     selected_role = st.session_state.get("selected_login_role")
@@ -1279,8 +1320,7 @@ if auth_stage == "unauthenticated":
         else:
             st.caption("Sign in to your Patient account or register a new Patient account.")
 
-        login_tab, register_tab = st.tabs(["Login", f"{role_meta['label']} Registration"])
-        with login_tab:
+        def _render_login_form():
             with st.form("login_form"):
                 username = st.text_input("Username", key="login_username")
                 password = st.text_input(
@@ -1296,8 +1336,24 @@ if auth_stage == "unauthenticated":
             if login_button:
                 _handle_role_login(selected_role, username, password)
 
-        with register_tab:
-            _render_role_registration_form(selected_role)
+        if selected_role == "patient":
+            login_tab, register_tab = st.tabs(["Login", "Patient Registration"])
+            with login_tab:
+                _render_login_form()
+            with register_tab:
+                _render_role_registration_form(selected_role)
+        else:
+            _render_login_form()
+            if selected_role == "admin":
+                st.info(
+                    "Public registration is disabled for Host accounts. "
+                    "Create the first Host account on the Host computer using `setup_host.py`."
+                )
+            else:
+                st.info(
+                    f"Public registration is disabled for {role_meta['label']} accounts. "
+                    "Only a logged-in Host can create Doctor and Auditor accounts."
+                )
 
     st.stop()
 
@@ -2319,15 +2375,25 @@ def render_auditor_dashboard(current_user):
         scan_summary = run_integrity_scan(actor_id=current_user["id"], update_timestamp=False)
         logs = get_audit_logs()
         failed_login_events = {
+            "LOGIN_FAILED",
+            "LOGIN_LOCKED",
             "PASSWORD_LOGIN_FAILED",
             "PASSWORD_LOCKED",
             "OTP_VERIFICATION_FAILED",
             "OTP_LOCKED",
             "WRONG_ROLE_LOGIN_ATTEMPT",
         }
-        denied_events = {"ACCESS_DENIED", "unauthorized_access_attempt"}
-        failed_logins = sum(1 for row in logs if str(row.get("event") or "") in failed_login_events)
-        denied_attempts = sum(1 for row in logs if str(row.get("event") or "") in denied_events)
+        denied_events = {"ACCESS_DENIED", "UNAUTHORIZED_ACCESS_ATTEMPT"}
+        failed_logins = sum(
+            1
+            for row in logs
+            if str(row.get("event") or "").strip().upper() in failed_login_events
+        )
+        denied_attempts = sum(
+            1
+            for row in logs
+            if str(row.get("event") or "").strip().upper() in denied_events
+        )
         ledger_res = scan_summary["ledger_check"]
 
         a1, a2, a3 = st.columns(3)
@@ -2509,7 +2575,8 @@ def render_admin_dashboard(current_user):
             elif staff_password != staff_confirm:
                 st.error("Passwords do not match.")
             else:
-                ok_create, res_create = create_staff_user(
+                ok_create, res_create = create_staff_account_as_host(
+                    st.session_state.get("auth_token"),
                     staff_name.strip(),
                     staff_username.strip(),
                     staff_password,

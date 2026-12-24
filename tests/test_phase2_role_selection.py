@@ -57,7 +57,8 @@ class Phase2RoleSelectionTests(unittest.TestCase):
         ):
             at.button(key=key)  # raises KeyError if missing
 
-        # All four roles expose Login + Registration tabs plus a Back button
+        # Patient portal exposes Login + Registration tabs plus Back button;
+        # Staff portals (Doctor, Host, Auditor) expose Login + Back button only.
         for key in (
             "select_role_patient",
             "select_role_doctor",
@@ -68,10 +69,13 @@ class Phase2RoleSelectionTests(unittest.TestCase):
             self.assertFalse(at.exception)
             at.text_input(key="login_username")
             at.text_input(key="login_password")
-            at.text_input(key="reg_name")
-            at.text_input(key="reg_username")
-            at.text_input(key="reg_password")
-            at.text_input(key="reg_confirm_password")
+            if key == "select_role_patient":
+                at.text_input(key="reg_name")
+                at.text_input(key="reg_username")
+                at.text_input(key="reg_password")
+                at.text_input(key="reg_confirm_password")
+            else:
+                self.assertFalse(any(t.key == "reg_name" for t in at.text_input))
             at.button(key="back_to_role_select").click().run()
             self.assertIsNone(at.session_state["selected_login_role"])
 
@@ -139,36 +143,34 @@ class Phase2RoleSelectionTests(unittest.TestCase):
         self.assertFalse(at_doc.exception)
         self.assertTrue(any("Mandatory Two-Factor Authentication Setup" in h.value for h in at_doc.header))
 
-    def test_self_registration_available_for_all_four_roles_and_enforces_2fa_for_staff(self):
-        test_cases = [
-            ("patient", "Self Patient", "self_pat", "SelfPat!2026", False),
-            ("doctor", "Self Doctor", "self_doc", "SelfDoc!2026", True),
-            ("admin", "Self Host", "self_host", "SelfHost!2026", True),
-            ("auditor", "Self Auditor", "self_aud", "SelfAud!2026", True),
-        ]
+    def test_public_registration_patient_only_and_blocks_staff_self_registration(self):
+        # Patient can self-register via UI and sign in
+        at_pat = AppTest.from_file(self.app_path, default_timeout=10).run()
+        at_pat.button(key="select_role_patient").click().run()
+        at_pat.text_input(key="reg_name").set_value("Self Patient")
+        at_pat.text_input(key="reg_username").set_value("self_pat")
+        at_pat.text_input(key="reg_password").set_value("SelfPat!2026")
+        at_pat.text_input(key="reg_confirm_password").set_value("SelfPat!2026")
+        at_pat.form_submit_button[1].click().run()
+        self.assertFalse(at_pat.exception)
+        self.assertTrue(any("Registration successful" in s.value for s in at_pat.success))
 
-        for role_key, full_name, uname, pwd, mandatory_2fa in test_cases:
+        at_pat.text_input(key="login_username").set_value("self_pat")
+        at_pat.text_input(key="login_password").set_value("SelfPat!2026")
+        at_pat.form_submit_button[0].click().run()
+        self.assertFalse(at_pat.exception)
+        self.assertTrue(at_pat.session_state["authenticated"])
+
+        # Staff roles do not expose public registration UI and server rejects them
+        for role_key in ("doctor", "admin", "auditor"):
             at = AppTest.from_file(self.app_path, default_timeout=10).run()
             at.button(key=f"select_role_{role_key}").click().run()
-            at.text_input(key="reg_name").set_value(full_name)
-            at.text_input(key="reg_username").set_value(uname)
-            at.text_input(key="reg_password").set_value(pwd)
-            at.text_input(key="reg_confirm_password").set_value(pwd)
-            at.form_submit_button[1].click().run()
             self.assertFalse(at.exception)
-            self.assertTrue(any("Registration successful" in s.value for s in at.success))
-
-            # Log in via the same role's Login tab
-            at.text_input(key="login_username").set_value(uname)
-            at.text_input(key="login_password").set_value(pwd)
-            at.form_submit_button[0].click().run()
-            self.assertFalse(at.exception)
-            if mandatory_2fa:
-                self.assertTrue(
-                    any("Mandatory Two-Factor Authentication Setup" in h.value for h in at.header)
-                )
-            else:
-                self.assertTrue(at.session_state["authenticated"])
+            self.assertFalse(any(t.key == "reg_name" for t in at.text_input))
+            self.assertTrue(any("Public registration is disabled" in i.value for i in at.info))
+            ok_pub, msg_pub = db.register_public_user("Blocked Staff", f"blk_{role_key}", "StrongPass!9", role=role_key)
+            self.assertFalse(ok_pub)
+            self.assertIn("patient", msg_pub.lower())
 
 
 if __name__ == "__main__":

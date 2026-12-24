@@ -1,6 +1,7 @@
 import hashlib
 import json
 import secrets
+import socket
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -287,6 +288,16 @@ def init_db():
         _migrate_permissions_table(con)
         _migrate_alerts_table(con)
 
+        existing_db_id = con.execute(
+            "SELECT value FROM system_state WHERE key='db_instance_id'"
+        ).fetchone()
+        if not existing_db_id:
+            con.execute(
+                """INSERT INTO system_state (key, value, updated_at)
+                   VALUES ('db_instance_id', ?, ?)""",
+                (secrets.token_hex(4).upper(), datetime.now().isoformat()),
+            )
+
 
 def _next_role_id(con, role, prefix):
     count = con.execute(
@@ -448,6 +459,30 @@ def get_system_state(key, default=None):
             (str(key),),
         ).fetchone()
         return row["value"] if row else default
+
+
+def get_database_identity():
+    """Return Host machine name, persistent short DB ID, total account count, and Host presence."""
+    db_id = get_system_state("db_instance_id")
+    if not db_id:
+        db_id = secrets.token_hex(4).upper()
+        set_system_state("db_instance_id", db_id)
+
+    with _db_session(write=False) as con:
+        account_count = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        has_host = (
+            con.execute(
+                "SELECT 1 FROM users WHERE LOWER(role)='admin' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+
+    return {
+        "host_name": socket.gethostname(),
+        "db_id": db_id,
+        "account_count": int(account_count),
+        "has_host": has_host,
+    }
 
 
 def get_all_users_map():
@@ -712,7 +747,14 @@ def get_user_trust_telemetry(user_id):
             (user_id,),
         ).fetchone()[0]
         denied_audit_count = con.execute(
-            "SELECT COUNT(*) FROM audit_logs WHERE actor=? AND event IN ('ACCESS_DENIED', 'LOGIN_FAILED', 'LOGIN_LOCKED', 'OTP_VERIFICATION_FAILED', 'WRONG_ROLE_LOGIN_ATTEMPT')",
+            """SELECT COUNT(*) FROM audit_logs
+               WHERE actor=? AND UPPER(event) IN (
+                   'ACCESS_DENIED', 'UNAUTHORIZED_ACCESS_ATTEMPT',
+                   'LOGIN_FAILED', 'LOGIN_LOCKED',
+                   'PASSWORD_LOGIN_FAILED', 'PASSWORD_LOCKED',
+                   'OTP_VERIFICATION_FAILED', 'OTP_LOCKED',
+                   'WRONG_ROLE_LOGIN_ATTEMPT'
+               )""",
             (user_id,),
         ).fetchone()[0]
 
@@ -813,6 +855,36 @@ def register_patient(name, username, password):
 
         except sqlite3.Error as e:
             return False, str(e)
+
+
+def register_public_user(name, username, password, role="patient"):
+    """Public self-registration endpoint; strictly limited to Patient accounts."""
+    clean_role = (role or "").strip().lower()
+    if clean_role != "patient":
+        return False, "Public registration is allowed for Patient accounts only. Doctor and Auditor accounts must be created by a logged-in Host."
+    return register_patient(name, username, password)
+
+
+def create_staff_account_as_host(auth_token, full_name, username, password, role):
+    """Server-side gated staff creation requiring an authenticated, 2FA-verified Host session."""
+    session = get_auth_session(auth_token)
+    if not session or not session.get("password_verified"):
+        return False, "Unauthorized: Host login session required."
+
+    actor = get_user_by_id(session["user_id"])
+    if not actor or (actor.get("role") or "").strip().lower() != "admin":
+        return False, "Unauthorized: Only a logged-in Host can create Doctor or Auditor accounts."
+
+    mandatory = is_2fa_mandatory(actor["role"])
+    has_2fa = bool(actor.get("totp_enabled")) and bool(actor.get("totp_enrolled"))
+    if (mandatory or has_2fa) and not session.get("otp_verified"):
+        return False, "Unauthorized: Host 2FA verification is required."
+
+    clean_role = (role or "").strip().lower()
+    if clean_role not in ("doctor", "auditor"):
+        return False, "Host portal can only create Doctor or Auditor accounts."
+
+    return create_staff_user(full_name, username, password, clean_role)
 
 
 def authenticate_with_status(
