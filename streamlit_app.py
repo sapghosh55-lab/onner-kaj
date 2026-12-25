@@ -38,6 +38,7 @@ from modules.database import (
     authenticate_with_status,
     broadcast_alert,
     create_auth_session,
+    create_host_on_host_machine,
     create_staff_account_as_host,
     disable_user_totp,
     ensure_user_zkp_keys,
@@ -84,6 +85,7 @@ from modules.database import (
     verify_user_zkp_identity,
 )
 from modules.notifications import get_external_alert_status
+from modules.security import is_browser_on_host_computer
 from modules.storage import (
     get_storage_status,
     inspect_record_integrity,
@@ -1269,7 +1271,7 @@ if auth_stage == "unauthenticated":
         )
         st.info(
             "Host administrator account is not configured yet. "
-            "On the Host computer, run setup_host.py to create the first Host account."
+            "On the Host computer, select Host below and use Create First Host Account (or run setup_host.py on the Host)."
         )
 
     selected_role = st.session_state.get("selected_login_role")
@@ -1342,18 +1344,86 @@ if auth_stage == "unauthenticated":
                 _render_login_form()
             with register_tab:
                 _render_role_registration_form(selected_role)
+        elif selected_role == "admin":
+            is_host_browser, host_reason, _ = is_browser_on_host_computer()
+            host_exists = db_identity["has_host"]
+            if is_host_browser:
+                host_tab_label = (
+                    "Create a new Host account"
+                    if host_exists
+                    else "Create First Host Account"
+                )
+                login_tab, create_host_tab = st.tabs(["Login", host_tab_label])
+                with login_tab:
+                    _render_login_form()
+                with create_host_tab:
+                    if host_exists:
+                        st.caption(
+                            "Forgot your Host password? Because this browser is on the Host computer itself, "
+                            "you can create a new Host account here. Mandatory TOTP 2FA setup will run on first login."
+                        )
+                    else:
+                        st.caption(
+                            "No Host account exists yet. Create the first Host account from the Host computer. "
+                            "Mandatory TOTP 2FA setup will run on first login."
+                        )
+
+                    with st.form("create_host_account_form"):
+                        h_name = st.text_input("Full Name", key="host_reg_name")
+                        h_user = st.text_input("Username", key="host_reg_username")
+                        h_pwd = st.text_input(
+                            "Password (minimum 8 characters)",
+                            type="password",
+                            key="host_reg_password",
+                        )
+                        h_confirm = st.text_input(
+                            "Confirm Password",
+                            type="password",
+                            key="host_reg_confirm_password",
+                        )
+                        create_host_btn = st.form_submit_button(
+                            host_tab_label,
+                            type="primary",
+                            width="stretch",
+                        )
+
+                    if create_host_btn:
+                        ok_host, res_host, meta_host = create_host_on_host_machine(
+                            h_name,
+                            h_user,
+                            h_pwd,
+                            h_confirm,
+                        )
+                        if ok_host:
+                            record_event(
+                                res_host,
+                                "HOST_ACCOUNT_CREATED",
+                                f"Role: admin | {host_tab_label} on Host computer (User ID: {res_host})",
+                            )
+                            st.success(
+                                f"Host account created! Your Host ID is `{res_host}`. "
+                                "Switch to the **Login** tab to sign in and complete mandatory 2FA setup."
+                            )
+                        else:
+                            if meta_host.get("status") == "refused_remote":
+                                record_event(
+                                    h_user.strip() or "REMOTE_CLIENT",
+                                    "UNAUTHORIZED_HOST_REGISTRATION_ATTEMPT",
+                                    meta_host.get("reason") or "Remote Host creation refused",
+                                )
+                            st.error(res_host)
+            else:
+                _render_login_form()
+                st.info(
+                    f"Public registration is disabled for Host accounts ({host_reason}). "
+                    "Only a browser running directly on the Host computer—or a logged-in Host on the Host Dashboard—can create a Host account."
+                )
         else:
             _render_login_form()
-            if selected_role == "admin":
-                st.info(
-                    "Public registration is disabled for Host accounts. "
-                    "Create the first Host account on the Host computer using `setup_host.py`."
-                )
-            else:
-                st.info(
-                    f"Public registration is disabled for {role_meta['label']} accounts. "
-                    "Only a logged-in Host can create Doctor and Auditor accounts."
-                )
+            st.info(
+                f"Public registration is disabled for {role_meta['label']} accounts. "
+                "Only a logged-in Host can create Doctor and Auditor accounts."
+            )
 
     st.stop()
 
@@ -2464,7 +2534,7 @@ def render_admin_dashboard(current_user):
 
     st.header("🖥️ Host Dashboard")
     st.caption(
-        "Manage Doctor and Auditor accounts, view system status, logs, and backups "
+        "Manage Host, Doctor, and Auditor accounts, view system status, logs, and backups "
         "(medical file contents are never exposed through Host controls)."
     )
     _render_alerts_panel(current_user)
@@ -2489,6 +2559,69 @@ def render_admin_dashboard(current_user):
     )
 
     with overview_tab:
+        st.subheader("Create Host, Doctor, or Auditor Account")
+        st.caption(
+            "Only a logged-in Host can create Host, Doctor, and Auditor accounts here. "
+            "New staff accounts must enroll in mandatory 2FA on first login."
+        )
+        with st.form("host_create_staff_form"):
+            staff_role = st.selectbox(
+                "Account Role",
+                ["doctor", "auditor", "admin"],
+                format_func=lambda r: _role_label(r),
+                key="host_staff_role",
+            )
+            staff_name = st.text_input("Full Name", key="host_staff_name")
+            staff_username = st.text_input("Username", key="host_staff_username")
+            staff_password = st.text_input(
+                "Password (minimum 8 characters)",
+                type="password",
+                key="host_staff_password",
+            )
+            staff_confirm = st.text_input(
+                "Confirm Password",
+                type="password",
+                key="host_staff_confirm",
+            )
+            create_staff_btn = st.form_submit_button(
+                "Create Account",
+                type="primary",
+                width="content",
+            )
+
+        if create_staff_btn:
+            _require_role("admin", auth_stage, current_user)
+            if staff_role not in ("admin", "doctor", "auditor"):
+                st.error("Host can only create Host, Doctor, or Auditor accounts here.")
+            elif not staff_name.strip() or not staff_username.strip():
+                st.error("Full name and username are required.")
+            elif len(staff_password) < 8:
+                st.error("Password must contain at least 8 characters.")
+            elif staff_password != staff_confirm:
+                st.error("Passwords do not match.")
+            else:
+                ok_create, res_create = create_staff_account_as_host(
+                    st.session_state.get("auth_token"),
+                    staff_name.strip(),
+                    staff_username.strip(),
+                    staff_password,
+                    staff_role,
+                )
+                if ok_create:
+                    record_event(
+                        current_user["id"],
+                        "STAFF_ACCOUNT_CREATED",
+                        f"Role: {staff_role} | Created account {res_create} by Host {current_user['id']}",
+                    )
+                    st.success(
+                        f"Created {_role_label(staff_role)} account ({res_create}). "
+                        "They must enroll in 2FA on first login."
+                    )
+                    st.rerun()
+                else:
+                    st.error(res_create)
+
+        st.divider()
         st.subheader("System Status")
         with st.expander("Remote access & host guide"):
             _render_host_guide()
@@ -2536,65 +2669,6 @@ def render_admin_dashboard(current_user):
                 st.error(f"{_format_status_badge('tampered')} — {tampered_count} record(s) failed verification.")
 
         _host_live_status()
-
-        st.divider()
-        st.subheader("Create Doctor or Auditor Account")
-        with st.form("host_create_staff_form"):
-            staff_role = st.selectbox(
-                "Account Role",
-                ["doctor", "auditor"],
-                format_func=lambda r: _role_label(r),
-                key="host_staff_role",
-            )
-            staff_name = st.text_input("Full Name", key="host_staff_name")
-            staff_username = st.text_input("Username", key="host_staff_username")
-            staff_password = st.text_input(
-                "Password (minimum 8 characters)",
-                type="password",
-                key="host_staff_password",
-            )
-            staff_confirm = st.text_input(
-                "Confirm Password",
-                type="password",
-                key="host_staff_confirm",
-            )
-            create_staff_btn = st.form_submit_button(
-                "Create Account",
-                type="primary",
-                width="content",
-            )
-
-        if create_staff_btn:
-            _require_role("admin", auth_stage, current_user)
-            if staff_role not in ("doctor", "auditor"):
-                st.error("Host can only create Doctor or Auditor accounts here.")
-            elif not staff_name.strip() or not staff_username.strip():
-                st.error("Full name and username are required.")
-            elif len(staff_password) < 8:
-                st.error("Password must contain at least 8 characters.")
-            elif staff_password != staff_confirm:
-                st.error("Passwords do not match.")
-            else:
-                ok_create, res_create = create_staff_account_as_host(
-                    st.session_state.get("auth_token"),
-                    staff_name.strip(),
-                    staff_username.strip(),
-                    staff_password,
-                    staff_role,
-                )
-                if ok_create:
-                    record_event(
-                        current_user["id"],
-                        "STAFF_ACCOUNT_CREATED",
-                        f"Created {staff_role} account {res_create}",
-                    )
-                    st.success(
-                        f"Created {_role_label(staff_role)} account ({res_create}). "
-                        "They must enroll in 2FA on first login."
-                    )
-                    st.rerun()
-                else:
-                    st.error(res_create)
 
         st.divider()
         st.subheader("Registered Accounts & Security Status")

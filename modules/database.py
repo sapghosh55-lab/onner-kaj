@@ -14,6 +14,7 @@ from modules.authenticator import (
     is_2fa_mandatory,
     is_lockout_active,
 )
+from modules.security import is_browser_on_host_computer
 from modules.zkp import (
     create_schnorr_proof,
     generate_zkp_keypair,
@@ -873,7 +874,7 @@ def create_staff_account_as_host(auth_token, full_name, username, password, role
 
     actor = get_user_by_id(session["user_id"])
     if not actor or (actor.get("role") or "").strip().lower() != "admin":
-        return False, "Unauthorized: Only a logged-in Host can create Doctor or Auditor accounts."
+        return False, "Unauthorized: Only a logged-in Host can create Host, Doctor, or Auditor accounts."
 
     mandatory = is_2fa_mandatory(actor["role"])
     has_2fa = bool(actor.get("totp_enabled")) and bool(actor.get("totp_enrolled"))
@@ -881,10 +882,35 @@ def create_staff_account_as_host(auth_token, full_name, username, password, role
         return False, "Unauthorized: Host 2FA verification is required."
 
     clean_role = (role or "").strip().lower()
-    if clean_role not in ("doctor", "auditor"):
-        return False, "Host portal can only create Doctor or Auditor accounts."
+    if clean_role not in ("admin", "doctor", "auditor"):
+        return False, "Host dashboard can only create Host, Doctor, or Auditor accounts."
 
     return create_staff_user(full_name, username, password, clean_role)
+
+
+def create_host_on_host_machine(full_name, username, password, confirm_password):
+    """Create a Host (admin) account only when the server verifies the browser is on the Host computer."""
+    is_host, reason, client_ip = is_browser_on_host_computer()
+    if not is_host:
+        return (
+            False,
+            f"Refused: Host accounts can only be created from a browser on the Host computer itself ({reason}).",
+            {"status": "refused_remote", "client_ip": client_ip, "reason": reason},
+        )
+
+    clean_name = (full_name or "").strip()
+    clean_username = (username or "").strip()
+    if not clean_name or not clean_username:
+        return False, "Full name and username are required.", {"status": "validation_error"}
+    if not password or len(password) < 8:
+        return False, "Password must contain at least 8 characters.", {"status": "validation_error"}
+    if password != confirm_password:
+        return False, "Passwords do not match.", {"status": "validation_error"}
+
+    ok, result = create_staff_user(clean_name, clean_username, password, "admin")
+    if not ok:
+        return False, result, {"status": "error"}
+    return True, result, {"status": "created", "client_ip": client_ip}
 
 
 def authenticate_with_status(

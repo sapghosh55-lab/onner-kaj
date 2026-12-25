@@ -182,10 +182,10 @@ class Phase6SyncAndSecurityTests(unittest.TestCase):
         )
         self.assertFalse(ok_no_otp)
 
-        # 5. Authenticated, 2FA-verified Host CAN create doctor & auditor, but NOT admin via web
+        # 5. Authenticated, 2FA-verified Host CAN create Host (admin), doctor, and auditor accounts
         host_tok = db.create_auth_session(host["id"], otp_verified=True)
-        ok_adm, _ = db.create_staff_account_as_host(host_tok, "Second Host", "host2", "StrongPass!9", "admin")
-        self.assertFalse(ok_adm)
+        ok_adm, adm_id = db.create_staff_account_as_host(host_tok, "Second Host", "host2", "StrongPass!9", "admin")
+        self.assertTrue(ok_adm, adm_id)
         ok_doc, doc_id = db.create_staff_account_as_host(host_tok, "Real Doc", "realdoc", "StrongPass!9", "doctor")
         self.assertTrue(ok_doc, doc_id)
         ok_aud, aud_id = db.create_staff_account_as_host(host_tok, "Real Aud", "realaud", "StrongPass!9", "auditor")

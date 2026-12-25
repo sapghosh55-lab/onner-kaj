@@ -1,6 +1,8 @@
 import hashlib
+import ipaddress
 import os
 import secrets
+import socket
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
@@ -197,3 +199,97 @@ def calculate_hash(data: bytes) -> str:
         raise TypeError("Data to hash must be bytes-like.")
 
     return hashlib.sha256(data).hexdigest()
+
+
+PROXY_FORWARD_HEADERS = frozenset(
+    {
+        "x-forwarded-for",
+        "forwarded",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
+        "x-client-ip",
+    }
+)
+
+
+def is_local_host_ip(ip_str: str) -> bool:
+    """Return True if ``ip_str`` is loopback or bound to a local interface on this Host."""
+    try:
+        ip = ipaddress.ip_address(str(ip_str).strip())
+    except ValueError:
+        return False
+
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    if ip.is_unspecified or ip.is_multicast:
+        return False
+    if ip.is_loopback:
+        return True
+
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((str(ip), 0))
+            return True
+        except OSError:
+            return False
+
+
+def is_browser_on_host_computer() -> tuple[bool, str, str | None]:
+    """Verify on the server that the current Streamlit browser session is on the Host itself.
+
+    Uses Streamlit's unforgeable WebSocket TCP peer ``client_context.remote_ip``
+    (not spoofable HTTP Host/Origin headers) and refuses if proxy forwarding
+    headers are present or if the peer IP cannot be verified.
+    """
+    try:
+        from streamlit import runtime
+        from streamlit.runtime.context import _get_client_context
+        from streamlit.runtime.scriptrunner_utils.script_run_context import get_script_run_ctx
+
+        if not runtime.exists():
+            return False, "Streamlit runtime is not active.", None
+        if get_script_run_ctx() is None:
+            return False, "No active browser session context.", None
+
+        client_context = _get_client_context()
+        if client_context is None:
+            return False, "Browser connection context is unavailable.", None
+
+        headers = getattr(client_context, "headers", None)
+        if headers is not None:
+            try:
+                header_items = headers.items() if hasattr(headers, "items") else []
+                for hk, hv in header_items:
+                    if str(hk).strip().lower() in PROXY_FORWARD_HEADERS and str(hv).strip():
+                        return (
+                            False,
+                            "Proxy forwarding headers detected; cannot confirm browser is on the Host computer.",
+                            None,
+                        )
+            except Exception:
+                return False, "Unable to inspect connection headers.", None
+
+        remote_ip = getattr(client_context, "remote_ip", None)
+        if not isinstance(remote_ip, str) or not remote_ip.strip():
+            return False, "Client network address is unavailable.", None
+
+        clean_ip = remote_ip.strip()
+        ip = ipaddress.ip_address(clean_ip)
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+
+        if ip.is_unspecified or ip.is_multicast:
+            return False, "Invalid client network address.", str(ip)
+
+        if ip.is_loopback:
+            return True, "Verified loopback connection on Host computer.", str(ip)
+
+        if is_local_host_ip(str(ip)):
+            return True, "Verified connection from the Host computer's own network address.", str(ip)
+
+        return False, "Browser is connecting from another computer.", str(ip)
+    except Exception:
+        return False, "Cannot verify that the browser is running on the Host computer.", None
