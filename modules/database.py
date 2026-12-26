@@ -809,7 +809,7 @@ def create_staff_user(full_name, username, password, role):
 
     with _db_session(write=True) as con:
         existing = con.execute(
-            "SELECT id FROM users WHERE username=?",
+            "SELECT id FROM users WHERE LOWER(TRIM(username))=LOWER(?)",
             (clean_username,),
         ).fetchone()
         if existing:
@@ -836,7 +836,7 @@ def register_patient(name, username, password):
 
     with _db_session(write=True) as con:
         existing = con.execute(
-            "SELECT id FROM users WHERE username=?",
+            "SELECT id FROM users WHERE LOWER(TRIM(username))=LOWER(?)",
             (clean_username,),
         ).fetchone()
 
@@ -866,26 +866,129 @@ def register_public_user(name, username, password, role="patient"):
     return register_patient(name, username, password)
 
 
-def create_staff_account_as_host(auth_token, full_name, username, password, role):
-    """Server-side gated staff creation requiring an authenticated, 2FA-verified Host session."""
+def _verify_logged_in_host(auth_token):
+    """Verify auth_token belongs to an active, 2FA-verified Host (admin) session."""
     session = get_auth_session(auth_token)
     if not session or not session.get("password_verified"):
-        return False, "Unauthorized: Host login session required."
+        return None, "Unauthorized: Host login session required."
 
     actor = get_user_by_id(session["user_id"])
     if not actor or (actor.get("role") or "").strip().lower() != "admin":
-        return False, "Unauthorized: Only a logged-in Host can create Host, Doctor, or Auditor accounts."
+        return None, "Unauthorized: Only a logged-in Host can perform this action."
 
     mandatory = is_2fa_mandatory(actor["role"])
     has_2fa = bool(actor.get("totp_enabled")) and bool(actor.get("totp_enrolled"))
     if (mandatory or has_2fa) and not session.get("otp_verified"):
-        return False, "Unauthorized: Host 2FA verification is required."
+        return None, "Unauthorized: Host 2FA verification is required."
+
+    return actor, None
+
+
+def create_staff_account_as_host(auth_token, full_name, username, password, role):
+    """Server-side gated staff creation requiring an authenticated, 2FA-verified Host session."""
+    _, err = _verify_logged_in_host(auth_token)
+    if err:
+        return False, err
 
     clean_role = (role or "").strip().lower()
     if clean_role not in ("admin", "doctor", "auditor"):
         return False, "Host dashboard can only create Host, Doctor, or Auditor accounts."
 
     return create_staff_user(full_name, username, password, clean_role)
+
+
+def reset_staff_password_as_host(auth_token, target_user_id, new_password, confirm_password):
+    """Server-side gated staff password reset requiring an authenticated, 2FA-verified Host."""
+    actor, err = _verify_logged_in_host(auth_token)
+    if err:
+        return False, err
+
+    clean_target_id = (target_user_id or "").strip()
+    if not clean_target_id:
+        return False, "Target account ID is required."
+    if not new_password or len(new_password) < 8:
+        return False, "New password must contain at least 8 characters."
+    if new_password != confirm_password:
+        return False, "Passwords do not match."
+
+    with _db_session(write=True) as con:
+        target = con.execute(
+            "SELECT id, full_name, username, role FROM users WHERE id=?",
+            (clean_target_id,),
+        ).fetchone()
+        if not target:
+            return False, "Staff account not found."
+        if (target["role"] or "").strip().lower() not in STAFF_ROLE_PREFIXES:
+            return False, "Only staff accounts (Host, Doctor, Auditor) can be reset here."
+
+        con.execute(
+            """UPDATE users
+               SET password_hash=?,
+                   password_failed_attempts=0,
+                   password_locked_until=NULL
+               WHERE id=?""",
+            (hash_password(new_password), clean_target_id),
+        )
+        if clean_target_id != actor["id"]:
+            con.execute(
+                "UPDATE auth_sessions SET revoked=1 WHERE user_id=?",
+                (clean_target_id,),
+            )
+
+        return True, {
+            "id": target["id"],
+            "full_name": target["full_name"],
+            "username": target["username"],
+            "role": target["role"],
+        }
+
+
+def unlock_account_as_host(auth_token, target_user_id):
+    """Server-side gated login lock clearing requiring an authenticated, 2FA-verified Host."""
+    _, err = _verify_logged_in_host(auth_token)
+    if err:
+        return False, err
+
+    clean_target_id = (target_user_id or "").strip()
+    if not clean_target_id:
+        return False, "Target account ID is required."
+
+    with _db_session(write=True) as con:
+        target = con.execute(
+            "SELECT id, full_name, username, role FROM users WHERE id=?",
+            (clean_target_id,),
+        ).fetchone()
+        if not target:
+            return False, "Account not found."
+
+        con.execute(
+            """UPDATE users
+               SET password_failed_attempts=0,
+                   password_locked_until=NULL,
+                   otp_failed_attempts=0,
+                   otp_locked_until=NULL
+               WHERE id=?""",
+            (clean_target_id,),
+        )
+        return True, {
+            "id": target["id"],
+            "full_name": target["full_name"],
+            "username": target["username"],
+            "role": target["role"],
+        }
+
+
+def find_case_conflict_usernames():
+    """Return any groups of existing usernames that differ only by case or whitespace."""
+    with _db_session(write=False) as con:
+        rows = con.execute(
+            "SELECT id, full_name, username, role FROM users ORDER BY id"
+        ).fetchall()
+    groups = {}
+    for row in rows:
+        key = str(row["username"] or "").strip().lower()
+        groups.setdefault(key, []).append(dict(row))
+    return {k: v for k, v in groups.items() if len(v) > 1}
 
 
 def create_host_on_host_machine(full_name, username, password, confirm_password):
@@ -931,9 +1034,14 @@ def authenticate_with_status(
     now = datetime.now()
     with _db_session(write=True) as con:
         user = con.execute(
-            "SELECT * FROM users WHERE username=?",
+            "SELECT * FROM users WHERE TRIM(username)=?",
             (clean_username,),
         ).fetchone()
+        if not user:
+            user = con.execute(
+                "SELECT * FROM users WHERE LOWER(TRIM(username))=LOWER(?) ORDER BY id LIMIT 1",
+                (clean_username,),
+            ).fetchone()
 
         if not user:
             return None, "invalid", {"attempts": 0, "max_attempts": max_attempts}

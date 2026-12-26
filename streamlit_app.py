@@ -74,10 +74,12 @@ from modules.database import (
     register_public_user,
     request_access,
     reset_otp_failures,
+    reset_staff_password_as_host,
     revoke_auth_session,
     revoke_emergency_access,
     save_user_totp_enrollment,
     set_system_state,
+    unlock_account_as_host,
     unlock_user_account,
     update_permission,
     update_user_notification_contacts,
@@ -258,6 +260,12 @@ def _init_session_state():
     st.session_state.setdefault("patient_consent_feedback", None)
     st.session_state.setdefault("pending_revoke_perm_id", None)
     st.session_state.setdefault("auditor_scan_results", None)
+    st.session_state.setdefault("host_create_staff_feedback", None)
+    st.session_state.setdefault("host_clear_staff_form", False)
+    st.session_state.setdefault("host_manage_feedback", None)
+    st.session_state.setdefault("host_pending_unlock_id", None)
+    st.session_state.setdefault("host_pending_reset_payload", None)
+    st.session_state.setdefault("host_clear_reset_form", False)
 
 
 _init_session_state()
@@ -2559,11 +2567,32 @@ def render_admin_dashboard(current_user):
     )
 
     with overview_tab:
+        if st.session_state.pop("host_clear_staff_form", False):
+            for field_key in (
+                "host_staff_name",
+                "host_staff_username",
+                "host_staff_password",
+                "host_staff_confirm",
+            ):
+                st.session_state[field_key] = ""
+
+        if st.session_state.pop("host_clear_reset_form", False):
+            for field_key in ("host_reset_pwd", "host_reset_pwd_confirm"):
+                st.session_state[field_key] = ""
+
         st.subheader("Create Host, Doctor, or Auditor Account")
         st.caption(
             "Only a logged-in Host can create Host, Doctor, and Auditor accounts here. "
             "New staff accounts must enroll in mandatory 2FA on first login."
         )
+        staff_feedback = st.session_state.pop("host_create_staff_feedback", None)
+        if staff_feedback:
+            fb_level, fb_msg = staff_feedback
+            if fb_level == "success":
+                st.success(fb_msg)
+            else:
+                st.error(fb_msg)
+
         with st.form("host_create_staff_form"):
             staff_role = st.selectbox(
                 "Account Role",
@@ -2591,9 +2620,11 @@ def render_admin_dashboard(current_user):
 
         if create_staff_btn:
             _require_role("admin", auth_stage, current_user)
+            clean_staff_name = staff_name.strip()
+            clean_staff_username = staff_username.strip()
             if staff_role not in ("admin", "doctor", "auditor"):
                 st.error("Host can only create Host, Doctor, or Auditor accounts here.")
-            elif not staff_name.strip() or not staff_username.strip():
+            elif not clean_staff_name or not clean_staff_username:
                 st.error("Full name and username are required.")
             elif len(staff_password) < 8:
                 st.error("Password must contain at least 8 characters.")
@@ -2602,21 +2633,25 @@ def render_admin_dashboard(current_user):
             else:
                 ok_create, res_create = create_staff_account_as_host(
                     st.session_state.get("auth_token"),
-                    staff_name.strip(),
-                    staff_username.strip(),
+                    clean_staff_name,
+                    clean_staff_username,
                     staff_password,
                     staff_role,
                 )
                 if ok_create:
+                    role_text = _role_label(staff_role)
                     record_event(
                         current_user["id"],
                         "STAFF_ACCOUNT_CREATED",
-                        f"Role: {staff_role} | Created account {res_create} by Host {current_user['id']}",
+                        f"Role: {staff_role} | Username: {clean_staff_username} | Created account {res_create} by Host {current_user['id']}",
                     )
-                    st.success(
-                        f"Created {_role_label(staff_role)} account ({res_create}). "
-                        "They must enroll in 2FA on first login."
+                    st.session_state.host_create_staff_feedback = (
+                        "success",
+                        f"Created {role_text} account — Username: `{clean_staff_username}` | "
+                        f"Role: `{role_text}` | Account ID: `{res_create}`. "
+                        "They must enroll in 2FA on first login.",
                     )
+                    st.session_state.host_clear_staff_form = True
                     st.rerun()
                 else:
                     st.error(res_create)
@@ -2671,21 +2706,32 @@ def render_admin_dashboard(current_user):
         _host_live_status()
 
         st.divider()
-        st.subheader("Registered Accounts & Security Status")
+        st.subheader("All Registered Accounts & Security Status")
+        manage_feedback = st.session_state.pop("host_manage_feedback", None)
+        if manage_feedback:
+            m_level, m_msg = manage_feedback
+            if m_level == "success":
+                st.success(m_msg)
+            else:
+                st.error(m_msg)
+
         users_overview = get_all_users_security_overview()
         if users_overview:
             rows = []
             locked_accounts = []
+            staff_accounts = []
             for u in users_overview:
                 pwd_locked, _ = is_lockout_active(u.get("password_locked_until"))
                 otp_locked, _ = is_lockout_active(u.get("otp_locked_until"))
                 is_locked = pwd_locked or otp_locked
                 if is_locked:
                     locked_accounts.append(u)
+                if u["role"] in ("admin", "doctor", "auditor"):
+                    staff_accounts.append(u)
                 rows.append(
                     {
-                        "User ID": u["id"],
-                        "Full Name": u["full_name"],
+                        "ID": u["id"],
+                        "Name": u["full_name"],
                         "Username": u["username"],
                         "Role": _role_label(u["role"]).upper(),
                         "2FA Policy": "Mandatory" if is_2fa_mandatory(u["role"]) else "Optional",
@@ -2695,26 +2741,146 @@ def render_admin_dashboard(current_user):
                 )
             st.dataframe(
                 pd.DataFrame(rows),
-                alt="User accounts, two-factor authentication, and lockout status",
+                alt="All registered accounts (ID, name, username, role, 2FA, and lock status)",
             )
 
+            if staff_accounts:
+                st.subheader("Reset Staff Password")
+                with st.form("host_reset_password_form"):
+                    reset_target = st.selectbox(
+                        "Select staff account (Host, Doctor, or Auditor)",
+                        staff_accounts,
+                        format_func=lambda u: f"{u['username']} ({u['id']} - {_role_label(u['role'])})",
+                        key="host_reset_user_select",
+                    )
+                    new_staff_pwd = st.text_input(
+                        "New Password (minimum 8 characters)",
+                        type="password",
+                        key="host_reset_pwd",
+                    )
+                    confirm_staff_pwd = st.text_input(
+                        "Confirm New Password",
+                        type="password",
+                        key="host_reset_pwd_confirm",
+                    )
+                    reset_submit_btn = st.form_submit_button(
+                        "Reset Staff Password",
+                        key="host_reset_pwd_btn",
+                    )
+
+                if reset_submit_btn:
+                    _require_role("admin", auth_stage, current_user)
+                    if len(new_staff_pwd) < 8:
+                        st.error("New password must contain at least 8 characters.")
+                    elif new_staff_pwd != confirm_staff_pwd:
+                        st.error("Passwords do not match.")
+                    else:
+                        st.session_state.host_pending_reset_payload = {
+                            "user_id": reset_target["id"],
+                            "username": reset_target["username"],
+                            "role": reset_target["role"],
+                            "new_password": new_staff_pwd,
+                            "confirm_password": confirm_staff_pwd,
+                        }
+
+                pending_reset = st.session_state.get("host_pending_reset_payload")
+                if pending_reset:
+                    st.warning(
+                        f"Confirm resetting password for **{pending_reset['username']}** "
+                        f"(`{pending_reset['user_id']}`, {_role_label(pending_reset['role'])})?"
+                    )
+                    rc1, rc2 = st.columns(2)
+                    with rc1:
+                        if st.button(
+                            "Confirm Password Reset",
+                            key="host_confirm_reset_pwd_btn",
+                            type="primary",
+                            width="stretch",
+                        ):
+                            _require_role("admin", auth_stage, current_user)
+                            ok_rst, res_rst = reset_staff_password_as_host(
+                                st.session_state.get("auth_token"),
+                                pending_reset["user_id"],
+                                pending_reset["new_password"],
+                                pending_reset["confirm_password"],
+                            )
+                            st.session_state.host_pending_reset_payload = None
+                            if ok_rst:
+                                record_event(
+                                    current_user["id"],
+                                    "STAFF_PASSWORD_RESET",
+                                    f"Reset password for {res_rst['id']} ({res_rst['username']}, role={res_rst['role']}) by Host {current_user['id']}",
+                                )
+                                st.session_state.host_manage_feedback = (
+                                    "success",
+                                    f"Password reset for `{res_rst['username']}` ({res_rst['id']}, {_role_label(res_rst['role'])}).",
+                                )
+                                st.session_state.host_clear_reset_form = True
+                                st.rerun()
+                            else:
+                                st.session_state.host_manage_feedback = ("error", res_rst)
+                                st.rerun()
+                    with rc2:
+                        if st.button(
+                            "Cancel",
+                            key="host_cancel_reset_pwd_btn",
+                            width="stretch",
+                        ):
+                            st.session_state.host_pending_reset_payload = None
+                            st.rerun()
+
             if locked_accounts:
+                st.subheader("Clear Login Lock")
                 target_user = st.selectbox(
-                    "Unlock locked account",
+                    "Locked account",
                     locked_accounts,
                     format_func=lambda u: f"{u['username']} ({u['id']} - {_role_label(u['role'])})",
                     key="host_unlock_user_select",
                 )
-                if st.button("Unlock Selected Account", key="host_unlock_btn"):
-                    _require_role("admin", auth_stage, current_user)
-                    if unlock_user_account(target_user["id"]):
-                        record_event(
-                            current_user["id"],
-                            "ACCOUNT_UNLOCKED",
-                            f"Unlocked account {target_user['id']}",
-                        )
-                        st.success(f"Unlocked account {target_user['id']}.")
-                        st.rerun()
+                if st.session_state.get("host_pending_unlock_id") == target_user["id"]:
+                    st.warning(
+                        f"Confirm clearing login lock for **{target_user['username']}** "
+                        f"(`{target_user['id']}`, {_role_label(target_user['role'])})?"
+                    )
+                    uc1, uc2 = st.columns(2)
+                    with uc1:
+                        if st.button(
+                            "Confirm Clear Lock",
+                            key="host_confirm_unlock_btn",
+                            type="primary",
+                            width="stretch",
+                        ):
+                            _require_role("admin", auth_stage, current_user)
+                            ok_ul, res_ul = unlock_account_as_host(
+                                st.session_state.get("auth_token"),
+                                target_user["id"],
+                            )
+                            st.session_state.host_pending_unlock_id = None
+                            if ok_ul:
+                                record_event(
+                                    current_user["id"],
+                                    "ACCOUNT_UNLOCKED",
+                                    f"Cleared login lock for {res_ul['id']} ({res_ul['username']}, role={res_ul['role']}) by Host {current_user['id']}",
+                                )
+                                st.session_state.host_manage_feedback = (
+                                    "success",
+                                    f"Cleared login lock for `{res_ul['username']}` ({res_ul['id']}).",
+                                )
+                                st.rerun()
+                            else:
+                                st.session_state.host_manage_feedback = ("error", res_ul)
+                                st.rerun()
+                    with uc2:
+                        if st.button(
+                            "Cancel",
+                            key="host_cancel_unlock_btn",
+                            width="stretch",
+                        ):
+                            st.session_state.host_pending_unlock_id = None
+                            st.rerun()
+                elif st.button("Clear Login Lock", key="host_unlock_btn"):
+                    st.session_state.host_pending_unlock_id = target_user["id"]
+                    st.rerun()
 
     with backups_tab:
         st.subheader("Host Backups")
